@@ -1,0 +1,96 @@
+MODULE Main;
+IMPORT A := Async;
+
+PROCEDURE Fair;
+VAR rt: A.Runtime; step: A.Step; r: A.Result; a,b,c,f,g: INTEGER;
+BEGIN
+  ASSERT(A.Open(rt,0) = A.Invalid);
+  ASSERT(A.Open(rt,3) = A.Ok);
+  ASSERT(A.Spawn(rt,10,a) = A.Ok);
+  ASSERT(A.Spawn(rt,20,b) = A.Ok);
+  ASSERT(A.Spawn(rt,30,c) = A.Ok);
+  f := -4; ASSERT((A.Start(rt,f) = A.Full) & (f = -4));
+  ASSERT((A.Next(rt,0,step) = A.Ok) & (step.id = a));
+  ASSERT(A.Yield(rt,a,11) = A.Ok);
+  ASSERT(A.Yield(rt,a,12) = A.Invalid);
+  ASSERT((A.Next(rt,0,step) = A.Ok) & (step.id = b));
+  ASSERT(A.Sleep(rt,b,10,21) = A.Ok);
+  ASSERT((A.Next(rt,1,step) = A.Ok) & (step.id = c));
+  ASSERT(A.Complete(rt,c,A.Succeeded,42) = A.Ok);
+  ASSERT((A.Take(rt,c,r) = A.Ok) & (r.value = 42));
+  ASSERT((A.Take(rt,c,r) = A.Invalid) & (r.value = 42));
+  ASSERT((A.Next(rt,0,step) = A.Invalid) & (step.id = c));
+  ASSERT((A.Next(rt,2,step) = A.Ok) & (step.id = a) & (step.context = 11));
+  ASSERT(A.Start(rt,f) = A.Ok);
+  ASSERT(A.Await(rt,a,f,12) = A.Ok);
+  ASSERT(A.Next(rt,9,step) = A.Empty);
+  ASSERT((A.Next(rt,10,step) = A.Ok) & (step.id = b) & (step.context = 21));
+  ASSERT(A.Await(rt,b,f,99) = A.Invalid);
+  ASSERT(A.Resolve(rt,f,A.Succeeded,77) = A.Ok);
+  ASSERT(A.Resolve(rt,f,A.Failed,88) = A.Invalid);
+  ASSERT(A.Take(rt,f,r) = A.Invalid);
+  ASSERT((A.Next(rt,10,step) = A.Ok) & (step.id = a) & (step.context = 12));
+  ASSERT((step.future = f) & (step.value = 77) & (step.outcome = A.Succeeded));
+  ASSERT((A.Status(rt,f) = A.Invalid) & (A.Active(rt) = 2));
+  ASSERT((A.Start(rt,g) = A.Ok) & (g # f));
+  ASSERT(A.Resolve(rt,f,A.Failed,0) = A.Invalid);
+  ASSERT(A.Resolve(rt,g,A.Failed,13) = A.Ok);
+  ASSERT(A.Await(rt,b,g,22) = A.Ok);
+  ASSERT((A.Next(rt,10,step) = A.Ok) & (step.id = b) & (step.outcome = A.Failed) & (step.value = 13));
+  ASSERT(A.Complete(rt,a,A.Succeeded,1) = A.Ok);
+  ASSERT(A.Complete(rt,b,A.Failed,13) = A.Ok);
+  ASSERT(A.Shutdown(rt) = A.Ok);
+  ASSERT((A.Take(rt,a,r) = A.Ok) & (r.value = 1));
+  ASSERT((A.Drain(rt,r) = A.Ok) & (r.id = b) & (r.value = 13));
+  ASSERT((A.Drain(rt,r) = A.Closed) & (A.Active(rt) = 0))
+END Fair;
+
+PROCEDURE Scope;
+VAR rt, other: A.Runtime; t, f, x, y, z, fresh, count, flags: INTEGER;
+    step: A.Step; result: A.Result;
+BEGIN
+  ASSERT(A.Open(rt,5) = A.Ok);
+  ASSERT(A.Open(other,1) = A.Ok);
+  ASSERT(A.Start(other,fresh) = A.Ok);
+  ASSERT(A.Spawn(rt,1,t) = A.Ok);
+  ASSERT(A.Start(rt,f) = A.Ok);
+  ASSERT(A.Spawn(rt,2,x) = A.Ok);
+  ASSERT(A.Start(rt,y) = A.Ok);
+  ASSERT(A.Spawn(rt,3,z) = A.Ok);
+  ASSERT(A.Resolve(rt,fresh,A.Succeeded,1) = A.Invalid);
+  ASSERT(A.Next(rt,0,step) = A.Ok);
+  ASSERT(A.Await(rt,t,f,11) = A.Ok);
+  ASSERT(A.Next(rt,0,step) = A.Ok);
+  ASSERT(A.Await(rt,x,y,21) = A.Ok);
+  ASSERT(A.Resolve(rt,y,A.Succeeded,44) = A.Ok);
+  ASSERT(A.Next(rt,0,step) = A.Ok);
+  ASSERT(A.Sleep(rt,z,999,31) = A.Ok);
+  ASSERT(A.Status(rt,t) = A.Waiting);
+  ASSERT(A.Drain(rt,result) = A.Invalid);
+  ASSERT(A.Shutdown(rt) = A.Ok); ASSERT(A.Shutdown(rt) = A.Ok);
+  ASSERT(A.Open(rt,5) = A.Invalid);
+  ASSERT(A.Resolve(rt,f,A.Succeeded,99) = A.Invalid);
+  ASSERT(A.Cancel(rt,t) = A.Invalid);
+  ASSERT(A.Spawn(rt,4,fresh) = A.Closed);
+  ASSERT(A.Next(rt,1000,step) = A.Closed);
+  WHILE A.Drain(rt,result) = A.Ok DO
+    IF result.id = y THEN
+      ASSERT((result.outcome = A.Succeeded) & (result.value = 44)); INC(flags)
+    ELSE ASSERT(result.outcome = A.Cancelled)
+    END;
+    ASSERT(A.Take(rt,result.id,result) = A.Invalid);
+    INC(count)
+  END;
+  ASSERT((count = 5) & (flags = 1) & (A.Active(rt) = 0));
+  ASSERT(A.Open(rt,1) = A.Ok); ASSERT(A.Start(rt,x) = A.Ok);
+  ASSERT((x # f) & (A.Resolve(rt,f,A.Succeeded,0) = A.Invalid));
+  ASSERT(A.Cancel(rt,x) = A.Ok);
+  ASSERT((A.Take(rt,x,result) = A.Ok) & (result.outcome = A.Cancelled));
+  ASSERT(A.Shutdown(rt) = A.Ok);
+  ASSERT(A.Shutdown(other) = A.Ok); ASSERT(A.Drain(other,result) = A.Ok)
+END Scope;
+
+PROCEDURE main(): INTEGER;
+BEGIN Fair; Scope
+RETURN 0 END main;
+END Main.

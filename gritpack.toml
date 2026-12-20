@@ -1,0 +1,10 @@
+[package]
+name = "@oberon/async"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Bounded cooperative tasks, futures and cancellation on Reactor."
+files = ["src/**", "README.md"]
+
+[dependencies]
+"@oberon/reactor" = "0.1.0"

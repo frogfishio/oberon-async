@@ -1,0 +1,275 @@
+MODULE Async;
+IMPORT R := Reactor;
+
+CONST
+  Ok* = 0; Empty* = 1; Full* = 2; Invalid* = 3; Closed* = 4;
+  Pending* = 5; Runnable* = 6; Running* = 7; Waiting* = 8; Sleeping* = 9;
+  Succeeded* = 10; Failed* = 11; Cancelled* = 12;
+  MaxCapacity* = 128; Last = 9223372036854775807;
+
+TYPE
+  Step* = RECORD id*, context*, future*, outcome*, value*: INTEGER END;
+  Result* = RECORD id*, outcome*, value*: INTEGER END;
+  Slot = RECORD
+    task: BOOLEAN;
+    id, state, value, context, ticket, peer: INTEGER
+  END;
+  Runtime* = RECORD
+    loop: R.Loop;
+    slots: ARRAY MaxCapacity OF Slot;
+    capacity, live, owner: INTEGER;
+    closing: BOOLEAN
+  END;
+
+VAR issued, lastOwner: INTEGER;
+
+(* Adapter ownership survives collection and shutdown. Reopening the same
+   runtime keeps its identity. Individual operation ids are never reused. *)
+PROCEDURE Identity*(VAR rt: Runtime): INTEGER;
+RETURN rt.owner
+END Identity;
+
+PROCEDURE Open*(VAR rt: Runtime; capacity: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Invalid;
+  IF (capacity > 0) & (capacity <= MaxCapacity) & (rt.live = 0)
+      & ((rt.capacity = 0) OR rt.closing) THEN
+    IF (rt.owner = 0) & (lastOwner = Last) THEN status := Full
+    ELSIF R.Open(rt.loop, capacity) = R.Ok THEN
+      IF rt.owner = 0 THEN INC(lastOwner); rt.owner := lastOwner END;
+      rt.capacity := capacity; rt.closing := FALSE; status := Ok
+    END
+  END
+RETURN status
+END Open;
+
+PROCEDURE Find(VAR rt: Runtime; id: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < rt.capacity) & (rt.slots[i].id # id) DO INC(i) END;
+  IF (id <= 0) OR (i = rt.capacity) THEN i := -1 END
+RETURN i
+END Find;
+
+PROCEDURE Active*(VAR rt: Runtime): INTEGER;
+RETURN rt.live
+END Active;
+
+PROCEDURE Status*(VAR rt: Runtime; id: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Find(rt, id);
+  IF i < 0 THEN status := Invalid ELSE status := rt.slots[i].state END
+RETURN status
+END Status;
+
+PROCEDURE Terminal(outcome: INTEGER): BOOLEAN;
+RETURN (outcome = Succeeded) OR (outcome = Failed) OR (outcome = Cancelled)
+END Terminal;
+
+(* One event per task at most. The loop therefore always has room to
+   enqueue a task which is not already scheduled. Admission stays atomic. *)
+PROCEDURE Create(VAR rt: Runtime; task: BOOLEAN; context: INTEGER; VAR id: INTEGER): INTEGER;
+VAR i, status, token, ticket: INTEGER;
+BEGIN
+  IF rt.capacity = 0 THEN status := Invalid
+  ELSIF rt.closing THEN status := Closed
+  ELSIF (rt.live = rt.capacity) OR (issued = Last) THEN status := Full
+  ELSE
+    token := issued + 1;
+    IF task & (R.PostTicket(rt.loop, token, ticket) # R.Ok) THEN status := Full
+    ELSE
+      WHILE rt.slots[i].id # 0 DO INC(i) END;
+      issued := token; INC(rt.live);
+      rt.slots[i].id := token; rt.slots[i].task := task;
+      rt.slots[i].peer := 0; rt.slots[i].context := context;
+      rt.slots[i].ticket := ticket; rt.slots[i].value := 0;
+      IF task THEN rt.slots[i].state := Runnable ELSE rt.slots[i].state := Pending END;
+      id := token; status := Ok
+    END
+  END
+RETURN status
+END Create;
+
+PROCEDURE Start*(VAR rt: Runtime; VAR future: INTEGER): INTEGER;
+RETURN Create(rt, FALSE, 0, future)
+END Start;
+
+PROCEDURE Spawn*(VAR rt: Runtime; context: INTEGER; VAR task: INTEGER): INTEGER;
+RETURN Create(rt, TRUE, context, task)
+END Spawn;
+
+PROCEDURE Queue(VAR rt: Runtime; i: INTEGER): INTEGER;
+VAR status, ticket: INTEGER;
+BEGIN
+  IF R.PostTicket(rt.loop, rt.slots[i].id, ticket) = R.Ok THEN
+    rt.slots[i].state := Runnable; rt.slots[i].ticket := ticket; status := Ok
+  ELSE status := Full
+  END
+RETURN status
+END Queue;
+
+PROCEDURE Yield*(VAR rt: Runtime; task, context: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Find(rt, task); status := Invalid;
+  IF (i >= 0) & (rt.slots[i].state = Running) THEN
+    status := Queue(rt, i);
+    IF status = Ok THEN rt.slots[i].context := context END
+  END
+RETURN status
+END Yield;
+
+PROCEDURE Sleep*(VAR rt: Runtime; task, deadline, context: INTEGER): INTEGER;
+VAR i, status, ticket: INTEGER;
+BEGIN
+  i := Find(rt, task); status := Invalid;
+  IF (i >= 0) & (rt.slots[i].state = Running) & (deadline >= 0) THEN
+    IF R.Schedule(rt.loop, task, deadline, ticket) = R.Ok THEN
+      rt.slots[i].context := context; rt.slots[i].ticket := ticket;
+      rt.slots[i].state := Sleeping; status := Ok
+    ELSE status := Full
+    END
+  END
+RETURN status
+END Sleep;
+
+PROCEDURE Resolve*(VAR rt: Runtime; future, outcome, value: INTEGER): INTEGER;
+VAR i, t, status: INTEGER;
+BEGIN
+  i := Find(rt, future); status := Invalid;
+  IF (i >= 0) & (rt.slots[i].state = Pending) & Terminal(outcome) THEN
+    status := Ok;
+    IF rt.slots[i].peer # 0 THEN
+      t := Find(rt, rt.slots[i].peer); status := Queue(rt, t)
+    END;
+    IF status = Ok THEN rt.slots[i].state := outcome; rt.slots[i].value := value END
+  END
+RETURN status
+END Resolve;
+
+PROCEDURE Await*(VAR rt: Runtime; task, future, context: INTEGER): INTEGER;
+VAR t, f, status: INTEGER;
+BEGIN
+  t := Find(rt, task); f := Find(rt, future); status := Invalid;
+  IF (t >= 0) & (f >= 0) & (rt.slots[t].state = Running)
+      & ~rt.slots[f].task & (rt.slots[f].peer = 0) THEN
+    IF rt.slots[f].state = Pending THEN rt.slots[t].state := Waiting; status := Ok
+    ELSE status := Queue(rt, t)
+    END;
+    IF status = Ok THEN
+      rt.slots[t].context := context; rt.slots[t].peer := future; rt.slots[f].peer := task
+    END
+  END
+RETURN status
+END Await;
+
+PROCEDURE Drop(VAR rt: Runtime; i: INTEGER);
+BEGIN rt.slots[i].id := 0; DEC(rt.live)
+END Drop;
+
+PROCEDURE Next*(VAR rt: Runtime; now: INTEGER; VAR step: Step): INTEGER;
+VAR token, i, f, status: INTEGER;
+BEGIN
+  IF rt.closing THEN status := Closed
+  ELSIF rt.capacity = 0 THEN status := Invalid
+  ELSE
+    status := R.Next(rt.loop, now, token);
+    IF status = R.Ok THEN
+      i := Find(rt, token);
+      step.id := token; step.context := rt.slots[i].context;
+      step.future := rt.slots[i].peer; step.outcome := 0; step.value := 0;
+      IF step.future # 0 THEN
+        f := Find(rt, step.future);
+        step.outcome := rt.slots[f].state; step.value := rt.slots[f].value;
+        Drop(rt, f); rt.slots[i].peer := 0
+      END;
+      rt.slots[i].state := Running; rt.slots[i].ticket := 0; status := Ok
+    ELSIF status = R.Empty THEN status := Empty
+    ELSE status := Invalid
+    END
+  END
+RETURN status
+END Next;
+
+PROCEDURE Complete*(VAR rt: Runtime; task, outcome, value: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Find(rt, task); status := Invalid;
+  IF (i >= 0) & (rt.slots[i].state = Running) & Terminal(outcome) THEN
+    rt.slots[i].state := outcome; rt.slots[i].value := value; status := Ok
+  END
+RETURN status
+END Complete;
+
+(* A completion already queued for a cancelled task becomes collectible
+   again. Never overwrite a successful result with a later cancellation. *)
+PROCEDURE Cancel*(VAR rt: Runtime; id: INTEGER): INTEGER;
+VAR i, f, status: INTEGER;
+BEGIN
+  i := Find(rt, id); status := Invalid;
+  IF (i >= 0) & ~Terminal(rt.slots[i].state) THEN
+    IF ~rt.slots[i].task THEN status := Resolve(rt, id, Cancelled, 0)
+    ELSIF (rt.slots[i].ticket = 0) OR (R.Cancel(rt.loop, rt.slots[i].ticket) = R.Ok) THEN
+      IF rt.slots[i].peer # 0 THEN
+        f := Find(rt, rt.slots[i].peer);
+        IF rt.slots[f].state = Pending THEN rt.slots[f].state := Cancelled END;
+        rt.slots[f].peer := 0; rt.slots[i].peer := 0
+      END;
+      rt.slots[i].state := Cancelled; rt.slots[i].ticket := 0; status := Ok
+    END
+  END
+RETURN status
+END Cancel;
+
+PROCEDURE Take*(VAR rt: Runtime; id: INTEGER; VAR result: Result): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Find(rt, id); status := Invalid;
+  IF (i >= 0) & (rt.slots[i].peer = 0) THEN
+    IF Terminal(rt.slots[i].state) THEN
+      result.id := id; result.outcome := rt.slots[i].state;
+      result.value := rt.slots[i].value; Drop(rt, i); status := Ok
+    ELSE status := Empty
+    END
+  END
+RETURN status
+END Take;
+
+PROCEDURE Shutdown*(VAR rt: Runtime): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  IF rt.capacity = 0 THEN status := Invalid
+  ELSIF rt.closing THEN status := Ok
+  ELSE
+    status := Ok;
+    FOR i := 0 TO rt.capacity - 1 DO
+      IF (rt.slots[i].id # 0) & rt.slots[i].task & ~Terminal(rt.slots[i].state) THEN
+        status := Cancel(rt, rt.slots[i].id);
+        ASSERT(status = Ok)
+      END
+    END;
+    FOR i := 0 TO rt.capacity - 1 DO
+      IF (rt.slots[i].id # 0) & (rt.slots[i].state = Pending) THEN
+        rt.slots[i].state := Cancelled
+      END
+    END;
+    IF R.Shutdown(rt.loop) = R.Ok THEN rt.closing := TRUE ELSE status := Invalid END
+  END
+RETURN status
+END Shutdown;
+
+PROCEDURE Drain*(VAR rt: Runtime; VAR result: Result): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  IF ~rt.closing THEN status := Invalid
+  ELSIF rt.live = 0 THEN status := Closed
+  ELSE
+    WHILE rt.slots[i].id = 0 DO INC(i) END;
+    status := Take(rt, rt.slots[i].id, result)
+  END
+RETURN status
+END Drain;
+END Async.
