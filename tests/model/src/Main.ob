@@ -1,0 +1,312 @@
+MODULE Main;
+IMPORT A := Async;
+
+(* Random calls, right and wrong ones, on a runtime and on a plain model of what the README says. After every call the
+   status, the outputs and the state of every identity must agree. The model keeps every identity it ever saw, and finds
+   the next event by looking at all of them. It uses nothing of the library but its constants. *)
+CONST
+  Rounds = 2000; Calls = 400; Most = Calls + 1;
+  Gone = 0;    (* an identity that was collected or consumed *)
+
+TYPE
+  (* Seq is the order in which the queued events were admitted. *)
+  Item = RECORD id, state, context, peer, value, deadline, seq: INTEGER; task: BOOLEAN; told: INTEGER END;
+
+VAR resumed, seed: INTEGER; current, earlier: A.Step;   (* the last two steps *)
+    one, two: A.Runtime;
+
+(* The library wants the whole step of a task. These give it the last one, with a number that is right or wrong. *)
+PROCEDURE Yield(VAR rt: A.Runtime; task, context: INTEGER): INTEGER;
+VAR step: A.Step;
+BEGIN step := current; step.id := task
+RETURN A.Yield(rt, step, context)
+END Yield;
+
+PROCEDURE Sleep(VAR rt: A.Runtime; task, deadline, context: INTEGER): INTEGER;
+VAR step: A.Step;
+BEGIN step := current; step.id := task
+RETURN A.Sleep(rt, step, deadline, context)
+END Sleep;
+
+PROCEDURE Await(VAR rt: A.Runtime; task, future, context: INTEGER): INTEGER;
+VAR step: A.Step;
+BEGIN step := current; step.id := task
+RETURN A.Await(rt, step, future, context)
+END Await;
+
+PROCEDURE Complete(VAR rt: A.Runtime; task, outcome, value: INTEGER): INTEGER;
+VAR step: A.Step;
+BEGIN step := current; step.id := task
+RETURN A.Complete(rt, step, outcome, value)
+END Complete;
+
+PROCEDURE Suspend(VAR rt: A.Runtime; task, context: INTEGER): INTEGER;
+VAR step: A.Step;
+BEGIN step := current; step.id := task
+RETURN A.Suspend(rt, step, context)
+END Suspend;
+
+PROCEDURE Draw(bound: INTEGER): INTEGER;
+BEGIN
+  seed := (seed * 1103515245 + 12345) MOD 2147483648;
+  RETURN seed DIV 256 MOD bound
+END Draw;
+
+PROCEDURE Ended(state: INTEGER): BOOLEAN;
+RETURN (state = A.Succeeded) OR (state = A.Failed) OR (state = A.Cancelled)
+END Ended;
+
+PROCEDURE Round(capacity: INTEGER; VAR rt: A.Runtime; VAR dispatched, delivered: INTEGER);
+VAR
+  item: ARRAY Most OF Item;
+  count, live, seq, clock, call, kind, x, y, outcome, value, context, now, id, want, got, i, best, deadline, left: INTEGER;
+  open, timerFirst: BOOLEAN; step, old: A.Step; result, before: A.Result;
+
+  (* The place of an identity. Now and then an identity that means nothing. *)
+  PROCEDURE Choose(): INTEGER;
+  VAR k: INTEGER;
+  BEGIN
+    k := 0;
+    IF (count > 0) & (Draw(20) > 0) THEN
+      (* Mostly a recent one, so that it is still alive. *)
+      k := count - Draw(count); IF Draw(4) > 0 THEN k := count - Draw(count) MOD (2 * capacity) END
+    END;
+    RETURN k
+  END Choose;
+
+  (* Often one that is in this state, so that the call is right; else x. *)
+  PROCEDURE Aim(x, state: INTEGER): INTEGER;
+  VAR k: INTEGER;
+  BEGIN
+    IF Draw(3) > 0 THEN FOR k := 1 TO count DO IF (item[k].state = state) & (item[k].peer = 0) THEN x := k END END END;
+    RETURN x
+  END Aim;
+
+  (* Item 0 stands for identities that nobody has. *)
+  PROCEDURE Known(k: INTEGER): INTEGER;
+  VAR id: INTEGER;
+  BEGIN
+    id := item[k].id; IF k = 0 THEN id := Draw(3) - 1 END;
+    RETURN id
+  END Known;
+
+  PROCEDURE Ready(k: INTEGER);
+  BEGIN
+    INC(seq); item[k].state := A.Runnable; item[k].seq := seq
+  END Ready;
+
+  PROCEDURE Leave(k: INTEGER);
+  BEGIN
+    item[k].state := Gone; DEC(live)
+  END Leave;
+
+  (* The task whose step was given and not answered, or 0. There is never more than one. *)
+  PROCEDURE Running(): INTEGER;
+  VAR k, found: INTEGER;
+  BEGIN
+    found := 0; FOR k := 1 TO count DO IF item[k].state = A.Running THEN ASSERT(found = 0); found := k END END;
+    RETURN found
+  END Running;
+
+  (* The oldest ready task, or with timers the sleeping one that is due first. 0 if there is none. *)
+  PROCEDURE First(state, now: INTEGER): INTEGER;
+  VAR k, best: INTEGER;
+  BEGIN
+    best := 0;
+    FOR k := 1 TO count DO
+      IF (item[k].state = state) & ((state = A.Runnable) OR (item[k].deadline <= now)) THEN
+        IF best = 0 THEN best := k
+        ELSIF (state = A.Sleeping) & (item[k].deadline # item[best].deadline) THEN
+          IF item[k].deadline < item[best].deadline THEN best := k END
+        ELSIF item[k].seq < item[best].seq THEN best := k END
+      END
+    END;
+    RETURN best
+  END First;
+
+  (* Is there a result that somebody could take? *)
+  PROCEDURE Ripe(): BOOLEAN;
+  VAR k: INTEGER; ripe: BOOLEAN;
+  BEGIN
+    ripe := FALSE; FOR k := 1 TO count DO ripe := ripe OR Ended(item[k].state) & (item[k].peer = 0) END;
+    RETURN ripe
+  END Ripe;
+
+  PROCEDURE Settle(k, outcome, value: INTEGER);
+  BEGIN
+    item[k].state := outcome; item[k].value := value;
+    IF ~item[k].task & (item[k].peer # 0) THEN Ready(item[k].peer) END
+  END Settle;
+
+  PROCEDURE Stop(k: INTEGER);
+  VAR p: INTEGER;
+  BEGIN
+    IF ~item[k].task THEN Settle(k, A.Cancelled, 0)
+    ELSE
+      p := item[k].peer; item[k].state := A.Cancelled; item[k].told := 0; item[k].value := 0; item[k].peer := 0;
+      IF p # 0 THEN
+        item[p].peer := 0;
+        IF item[p].state = A.Pending THEN item[p].state := A.Cancelled; item[p].value := 0 END
+      END
+    END
+  END Stop;
+
+  PROCEDURE Agree();
+  VAR k, state: INTEGER;
+  BEGIN
+    ASSERT(got = want); ASSERT(A.Active(rt) = live);
+    FOR k := 1 TO count DO
+      state := item[k].state; IF state = Gone THEN state := A.Invalid END;
+      ASSERT(A.Status(rt, item[k].id) = state)
+    END
+  END Agree;
+
+BEGIN
+  count := 0; live := 0; seq := 0; clock := A.FirstTime; timerFirst := FALSE; open := TRUE;
+  ASSERT(A.Open(rt, capacity) = A.Ok);
+  FOR call := 1 TO Calls DO
+    kind := Draw(100); x := Choose(); y := Choose(); context := Draw(1000); value := Draw(1000) - 500; want := A.Invalid;
+    outcome := A.Succeeded + Draw(3); IF Draw(20) = 0 THEN outcome := Draw(15) END;
+    IF kind < 22 THEN
+      id := -1;
+      IF ~open THEN want := A.Closed ELSIF live = capacity THEN want := A.Full; IF Ripe() THEN want := A.Untaken END ELSE want := A.Ok END;
+      IF kind < 11 THEN got := A.Spawn(rt, context, id) ELSE got := A.Start(rt, id) END;
+      IF want = A.Ok THEN
+        INC(count); INC(live); item[count].id := id; item[count].task := kind < 11; item[count].context := context;
+        item[count].state := A.Pending; IF kind < 11 THEN Ready(count) END;
+        IF count > 1 THEN ASSERT(id > item[count - 1].id) END; ASSERT(id > 0)
+      ELSE ASSERT(id = -1) END
+    ELSIF kind < 45 THEN
+      now := clock + Draw(4); IF Draw(15) = 0 THEN now := clock - 1 END; IF Draw(60) = 0 THEN now := now - A.FirstTime END;
+      old.id := -5; old.context := -6; old.future := -7; old.outcome := -8; old.value := -9; step := old;
+      got := A.Next(rt, now, step); best := 0;
+      IF ~open THEN want := A.Closed
+      ELSIF (now >= A.FirstTime) & (Running() # 0) THEN
+        want := A.Forgotten; i := Running(); old.id := item[i].id; old.context := item[i].context; old.future := 0; old.outcome := 0; old.value := 0
+      ELSIF now >= clock THEN
+        clock := now; want := A.Empty; best := First(A.Runnable, now); i := First(A.Sleeping, now);
+        IF (i # 0) & (timerFirst OR (best = 0)) THEN best := i END;
+        IF best # 0 THEN
+          want := A.Ok; timerFirst := item[best].state = A.Runnable; INC(dispatched);
+          old.id := item[best].id; old.context := item[best].context; old.future := 0; old.outcome := item[best].told; old.value := 0;
+          IF item[best].told # 0 THEN old.value := item[best].value; item[best].told := 0; item[best].value := 0; INC(resumed) END;
+          i := item[best].peer;
+          IF i # 0 THEN
+            old.future := item[i].id; old.outcome := item[i].state; old.value := item[i].value; INC(delivered);
+            Leave(i); item[best].peer := 0
+          END;
+          item[best].state := A.Running; earlier := current; current := step;
+          ASSERT((A.Yield(rt, earlier, 0) = A.Invalid) & (A.Sleep(rt, earlier, now, 0) = A.Invalid) & (A.Suspend(rt, earlier, 0) = A.Invalid));
+          ASSERT((A.Complete(rt, earlier, A.Failed, 0) = A.Invalid) & A.IsRunning(rt, current) & ~A.IsRunning(rt, earlier))
+        END
+      END;
+      ASSERT((step.id = old.id) & (step.context = old.context));
+      ASSERT((step.future = old.future) & (step.outcome = old.outcome) & (step.value = old.value))
+    ELSIF kind < 52 THEN
+      x := Aim(x, A.Running);
+      IF item[x].state = A.Running THEN want := A.Ok END;
+      IF kind < 49 THEN
+        got := Yield(rt, Known(x), context);
+        IF want = A.Ok THEN item[x].context := context; Ready(x) END
+      ELSE
+        got := Suspend(rt, Known(x), context);
+        IF want = A.Ok THEN item[x].context := context; item[x].state := A.Waiting END
+      END
+    ELSIF kind < 60 THEN
+      x := Aim(x, A.Running);
+      deadline := clock + Draw(12) - 2; IF Draw(15) = 0 THEN deadline := Draw(1000) - 1 END;
+      IF (item[x].state = A.Running) & (deadline >= A.FirstTime) THEN want := A.Ok END;
+      got := Sleep(rt, Known(x), deadline, context);
+      IF want = A.Ok THEN
+        INC(seq); item[x].state := A.Sleeping; item[x].seq := seq; item[x].deadline := deadline; item[x].context := context
+      END
+    ELSIF kind < 74 THEN
+      x := Aim(x, A.Running);
+      IF (item[x].state = A.Running) & (y > 0) & ~item[y].task & (item[y].state # Gone) & (item[y].peer = 0) THEN want := A.Ok END;
+      got := Await(rt, Known(x), Known(y), context);
+      IF want = A.Ok THEN
+        item[x].context := context; item[x].peer := y; item[y].peer := x;
+        IF Ended(item[y].state) THEN Ready(x) ELSE item[x].state := A.Waiting END
+      END
+    ELSIF kind < 77 THEN
+      x := Aim(x, A.Waiting);
+      IF (item[x].state = A.Waiting) & (item[x].peer = 0) & Ended(outcome) THEN want := A.Ok END;
+      got := A.Resume(rt, Known(x), outcome, value);
+      IF want = A.Ok THEN item[x].told := outcome; item[x].value := value; Ready(x) END
+    ELSIF kind < 84 THEN
+      x := Aim(x, A.Pending);
+      IF (item[x].state = A.Pending) & Ended(outcome) THEN want := A.Ok END;
+      got := A.Resolve(rt, Known(x), outcome, value);
+      IF want = A.Ok THEN Settle(x, outcome, value) END
+    ELSIF kind < 88 THEN
+      x := Aim(x, A.Running);
+      IF (item[x].state = A.Running) & Ended(outcome) THEN want := A.Ok END;
+      got := Complete(rt, Known(x), outcome, value);
+      IF want = A.Ok THEN Settle(x, outcome, value) END
+    ELSIF kind < 91 THEN
+      IF (x > 0) & (item[x].state # Gone) & ~Ended(item[x].state) THEN want := A.Ok END;
+      got := A.Cancel(rt, Known(x));
+      IF want = A.Ok THEN Stop(x) END
+    ELSIF kind < 97 THEN
+      x := Aim(x, A.Succeeded + Draw(3));
+      before.id := -5; before.outcome := -6; before.value := -7; result := before;
+      IF (x > 0) & (item[x].state # Gone) & (item[x].task OR (item[x].peer = 0)) THEN
+        want := A.Empty;
+        IF Ended(item[x].state) THEN
+          want := A.Ok; before.id := item[x].id; before.outcome := item[x].state; before.value := item[x].value; Leave(x)
+        END
+      END;
+      got := A.Take(rt, Known(x), result);
+      ASSERT((result.id = before.id) & (result.outcome = before.outcome) & (result.value = before.value))
+    ELSIF kind < 99 THEN
+      deadline := -3; left := -3; got := A.NextDeadline(rt, deadline); want := A.Closed;
+      IF open THEN
+        want := A.Ok; i := First(A.Sleeping, 9223372036854775807); left := -1; IF i # 0 THEN left := item[i].deadline END
+      END;
+      ASSERT(deadline = left)
+    ELSE
+      IF (call > Calls - 100) & (Draw(2) = 0) THEN
+        want := A.Ok; got := A.Shutdown(rt);
+        IF open THEN
+          (* Tasks first: that detaches their futures, and nothing is left to wake. *)
+          FOR i := 1 TO count DO IF item[i].task & (item[i].state # Gone) & ~Ended(item[i].state) THEN Stop(i) END END;
+          FOR i := 1 TO count DO IF item[i].state = A.Pending THEN Stop(i) END END;
+          open := FALSE
+        END
+      ELSE
+        (* A runtime in use cannot be opened, and one that is not shut down cannot be drained. *)
+        IF live > 0 THEN got := A.Open(rt, capacity)
+        ELSE got := A.Open(rt, A.MaxCapacity + 1) END
+      END
+    END;
+    Agree
+  END;
+  (* What is left comes out once each, in any order. *)
+  IF open THEN
+    ASSERT(A.Drain(rt, result) = A.Invalid); ASSERT(A.Shutdown(rt) = A.Ok);
+    FOR i := 1 TO count DO IF item[i].task & (item[i].state # Gone) & ~Ended(item[i].state) THEN Stop(i) END END;
+    FOR i := 1 TO count DO IF item[i].state = A.Pending THEN Stop(i) END END
+  END;
+  got := A.Ok; want := A.Ok; Agree;
+  WHILE A.Drain(rt, result) = A.Ok DO
+    i := count; WHILE (i > 0) & (item[i].id # result.id) DO DEC(i) END;
+    ASSERT((i > 0) & (item[i].state = result.outcome) & (item[i].value = result.value)); Leave(i)
+  END;
+  ASSERT((live = 0) & (A.Active(rt) = 0)); ASSERT(A.Drain(rt, result) = A.Closed)
+END Round;
+
+PROCEDURE main(): INTEGER;
+VAR i, dispatched, delivered: INTEGER;
+BEGIN
+  seed := 20261226; dispatched := 0; delivered := 0;
+  FOR i := 1 TO Rounds DO
+    (* Two runtimes in turn, each opened again after every round. *)
+    IF ODD(i) THEN Round(1 + Draw(12), one, dispatched, delivered)
+    ELSIF i MOD 20 = 0 THEN Round(A.MaxCapacity, two, dispatched, delivered)
+    ELSE Round(2 + Draw(5), two, dispatched, delivered) END
+  END;
+  (* The comparison says something only if much of it went through. *)
+  ASSERT((dispatched > 20 * Rounds) & (2 * delivered > 3 * Rounds) & (resumed > Rounds));
+  RETURN 0
+END main;
+END Main.

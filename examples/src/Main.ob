@@ -1,0 +1,29 @@
+(* Async alone, without a clock and without sockets: the program says what time it is. *)
+MODULE Main;
+IMPORT Async, Console := IO.Console;
+
+CONST Tick = 1; Tock = 2; Second = 1000000000;
+
+VAR tasks: Async.Runtime;
+
+PROCEDURE main(): INTEGER;
+VAR step: Async.Step; result: Async.Result; clock, now: INTEGER;
+BEGIN
+  ASSERT(Async.Open(tasks, 1) = Async.Ok); ASSERT(Async.Spawn(tasks, Tick, clock) = Async.Ok);
+  now := Async.FirstTime;
+  WHILE now >= Async.FirstTime DO
+    IF Async.Next(tasks, now, step) = Async.Ok THEN
+      IF step.context = Tick THEN
+        ASSERT(Console.PrintLine("tick") = 0); ASSERT(Async.Sleep(tasks, step, now + Second, Tock) = Async.Ok)
+      ELSE
+        ASSERT(Console.PrintLine("tock") = 0); ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+      END
+    ELSE
+      (* Nothing to do now. A real program would wait here; this one moves its clock. At the end this gives -1. *)
+      ASSERT(Async.NextDeadline(tasks, now) = Async.Ok)
+    END
+  END;
+  ASSERT(Async.Take(tasks, clock, result) = Async.Ok)
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,56 @@
+(* Prints the table of the README: nanoseconds for a step, the best and the worst of ten rounds. Start it with
+     oberon run --member benchmarks -O *)
+MODULE Main;
+IMPORT Async, Console := IO.Console, Text, Host;
+
+CONST Steps = 200000; Rounds = 10; Yields = 0; Sleeps = 1;
+
+VAR tasks: Async.Runtime; least, most: ARRAY 2 OF INTEGER;
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Print;
+
+PROCEDURE Note(what, nanoseconds: INTEGER);
+VAR each: INTEGER;
+BEGIN
+  each := (nanoseconds + Steps DIV 2) DIV Steps;
+  IF each < least[what] THEN least[what] := each END; IF each > most[what] THEN most[what] := each END
+END Note;
+
+PROCEDURE Range(what: INTEGER): STRING;
+RETURN Text.FromInt(least[what]) + " to " + Text.FromInt(most[what])
+END Range;
+
+(* All of `count` tasks are busy. The time that Async sees is made up, so nothing has to be waited for. *)
+PROCEDURE Measure(count: INTEGER);
+VAR i, round, task, begin, now: INTEGER; step: Async.Step; result: Async.Result;
+BEGIN
+  least[Yields] := 9223372036854775807; most[Yields] := 0; least[Sleeps] := 9223372036854775807; most[Sleeps] := 0;
+  FOR round := 1 TO Rounds DO
+    now := Async.FirstTime; ASSERT(Async.Open(tasks, count) = Async.Ok);
+    FOR i := 1 TO count DO ASSERT(Async.Spawn(tasks, 0, task) = Async.Ok) END;
+    begin := Host.Monotonic();
+    FOR i := 1 TO Steps DO ASSERT(Async.Next(tasks, now, step) = Async.Ok); ASSERT(Async.Yield(tasks, step, 0) = Async.Ok) END;
+    Note(Yields, Host.Monotonic() - begin);
+    FOR i := 1 TO count DO ASSERT(Async.Next(tasks, now, step) = Async.Ok); ASSERT(Async.Sleep(tasks, step, now + 1 + i * 7919 MOD 1000, 0) = Async.Ok) END;
+    begin := Host.Monotonic();
+    FOR i := 1 TO Steps DO
+      IF Async.Next(tasks, now, step) = Async.Empty THEN
+        ASSERT(Async.NextDeadline(tasks, now) = Async.Ok); ASSERT(Async.Next(tasks, now, step) = Async.Ok)
+      END;
+      ASSERT(Async.Sleep(tasks, step, now + 1 + i * 7919 MOD 1000, 0) = Async.Ok)
+    END;
+    Note(Sleeps, Host.Monotonic() - begin);
+    ASSERT(Async.Shutdown(tasks) = Async.Ok); WHILE Async.Drain(tasks, result) = Async.Ok DO END
+  END;
+  Print("| " + Text.FromInt(count) + " | " + Range(Yields) + " | " + Range(Sleeps) + " |")
+END Measure;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Print("| Tasks, all of them busy | `Next` and `Yield` | `Next` and `Sleep` |"); Print("|---|---|---|");
+  Measure(1); Measure(128); Measure(4096); Measure(65536)
+RETURN 0
+END main;
+END Main.

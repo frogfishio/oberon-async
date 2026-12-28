@@ -1,0 +1,471 @@
+(*! Do you have many things that wait, for a time or for an answer, and little to compute? This lets one thread look after them all. To use
+    all cores, take @oberon/workers. For sockets, add @oberon/async-io. *)
+(** Tasks that take turns in one thread. Oberon has no `await`, so a task is not a procedure that stops in the middle: it is a number of yours,
+    the context, that says what to do next.
+
+    Open a runtime and Spawn tasks. Then call Next again and again. Each step names a task and its context. Do that piece of work, then say how
+    the task goes on, with exactly one of Yield, Sleep, Await or Complete, and give it that step. A future is a result that comes later: Start
+    makes one, Resolve fills it, and Await lets one task wait for it.
+
+    Nothing here waits or reads a clock: you give the time to Next, as nanoseconds after FirstTime. To let the program wait for the next deadline, and
+    for sockets, use AsyncIO.Next of @oberon/async-io instead. It needs no heap. Tasks and futures are named by numbers that are never used
+    twice. Calls return Ok or another status from here, and change nothing unless it is Ok, except that Next moves the time on. *)
+MODULE Async;
+IMPORT R := Reactor;
+
+CONST
+  (** Done. *)
+  Ok* = 0;
+  (** From Next: no task can go on now. From Take: it is not finished yet. *)
+  Empty* = 1;
+  (** The runtime holds as many tasks and futures as Open allowed, and none of them has a result that you could Take. *)
+  Full* = 2;
+  (** An argument is out of range, or the task or future does not exist or is not in a state that allows this. *)
+  Invalid* = 3;
+  (** After Shutdown. From Drain: and every result was taken. *)
+  Closed* = 4;
+  (** State of a future: it has no result yet. *)
+  Pending* = 5;
+  (** State of a task: Next will return it. *)
+  Runnable* = 6;
+  (** State of a task: Next has returned it, and you have not said yet how it goes on. *)
+  Running* = 7;
+  (** State of a task: it waits for a future, or for Resume. *)
+  Waiting* = 8;
+  (** State of a task: it waits for a time. *)
+  Sleeping* = 9;
+  (** From Next: the task of the step before was not told how to go on, so it would never go on. `step.id` and `step.context` say which one. *)
+  Forgotten* = 10;
+  (** From Spawn and Start: there is no room, because of results that nobody took. Take them, or the runtime stays full. *)
+  Untaken* = 11;
+  (** Outcome of a task or future: `value` is its result. *)
+  Succeeded* = 110;
+  (** Outcome of a task or future: `value` can say why. *)
+  Failed* = 111;
+  (** Outcome of a task or future: it was cancelled. *)
+  Cancelled* = 112;
+  (** The most tasks and futures of one runtime, together. LIMITS.md says why. *)
+  MaxCapacity* = R.MaxCapacity;
+  (** Times start here, so that a delay, a context, or a time from another clock is noticed in the place of a time. With a clock of your own, add this:
+      Async.FirstTime + Host.Monotonic(). AsyncIO.Now and AsyncIO.Later do it already. *)
+  FirstTime* = 1000000000000000000;   (* LIMITS.md#first-time *)
+  (* Tasks and futures have numbers between these two. Contexts are small numbers, so a context in the place of a future is noticed. *)
+  First = 4294967296; Last = 9223372036854775807; LastOwner = 9223372036854775807;   (* LIMITS.md#numbers-of-tasks *)
+
+TYPE
+  (** What Next gives you to do.
+
+      `id`: the task. `context`: the number that you gave with Spawn, Yield, Sleep or Await.
+      `future`: if the task waited for a future, that future, which is gone now; otherwise 0.
+      `outcome`, `value`: how that future ended, Succeeded, Failed or Cancelled, and its value. After Suspend, what was given with Resume.
+      Otherwise 0. *)
+  Step* = RECORD id*, context*, future*, outcome*, value*, turn: INTEGER END;
+  (** How a task or future ended.
+
+      `id`: which one. `outcome`: Succeeded, Failed or Cancelled. `value`: the number given with Complete or Resolve, 0 if it was cancelled. *)
+  Result* = RECORD id*, outcome*, value*: INTEGER END;
+  Slot = RECORD
+    task: BOOLEAN;
+    id, state, value, context, peer: INTEGER;
+    ticket: INTEGER;   (* of the event in the loop. A running task keeps it as the number of its turn, because no ticket comes twice. *)
+    next: INTEGER   (* if it is free: the place that becomes used after this one; if it is a task: the outcome given with Resume, or 0 *)
+  END;
+  (** A runtime with its tasks and futures. It is not ready before Open. Do not copy one that is open.
+      Declare it at module level, not in a procedure: it takes 7.3 MB of address space, but memory only for the capacity that you open it with. *)
+  Runtime* = RECORD
+    loop: R.Loop;
+    slots: ARRAY MaxCapacity OF Slot;
+    capacity, live, owner: INTEGER;
+    fresh: INTEGER;            (* the places from this one on were never used since Open *)
+    free, freeLast: INTEGER;   (* the row of places that are free again; free is -1 if it is empty *)
+    drained: INTEGER;          (* after Shutdown: nothing is left in the places before this one *)
+    running: INTEGER;          (* the place of the task that got the last step. Only this one can be Running *)
+    untaken: INTEGER;          (* how many have ended and could be taken *)
+    closing, reserved: BOOLEAN
+  END;
+
+(* `issued` grows over all runtimes, and no number is ever given out twice. The remainder of a number by the capacity is its place, so
+   nothing has to be searched. Places are used in turn, so few numbers are left out for that. *)
+VAR issued, lastOwner: INTEGER;
+
+(** A number that tells this runtime from all others in the program, 0 before the first Open. It stays the same when you open the runtime again.
+    It is for libraries that connect something to a runtime. *)
+PROCEDURE Identity*(VAR rt: Runtime): INTEGER;
+RETURN rt.owner
+END Identity;
+
+(** Open a runtime for up to `capacity` tasks and futures together, 1 to MaxCapacity. Each counts until its result was taken. After Shutdown you
+    can open it again once Drain has returned Closed. Otherwise Invalid. *)
+PROCEDURE Open*(VAR rt: Runtime; capacity: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Invalid;
+  IF (capacity > 0) & (capacity <= MaxCapacity) & (rt.live = 0)
+      & ((rt.capacity = 0) OR rt.closing) THEN
+    IF (rt.owner = 0) & (lastOwner = LastOwner) THEN status := Full
+    ELSIF R.Open(rt.loop, capacity) = R.Ok THEN
+      IF rt.owner = 0 THEN INC(lastOwner); rt.owner := lastOwner END;
+      (* No place holds a number now, so none has to be touched, and the system gives memory only for those that are used. *)
+      rt.fresh := 0; rt.free := -1; rt.running := 0;
+      rt.capacity := capacity; rt.closing := FALSE; status := Ok
+    END
+  END
+RETURN status
+END Open;
+
+PROCEDURE Find(VAR rt: Runtime; id: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := -1;
+  IF (id > 0) & (rt.capacity > 0) THEN
+    i := id MOD rt.capacity;
+    IF rt.slots[i].id # id THEN i := -1 END
+  END
+RETURN i
+END Find;
+
+(** How many tasks and futures there are, with those that ended but whose result was not taken. *)
+PROCEDURE Active*(VAR rt: Runtime): INTEGER;
+RETURN rt.live
+END Active;
+
+(** The state of a task or future: Pending, Runnable, Running, Waiting, Sleeping, Succeeded, Failed or Cancelled. Invalid if there is none with
+    this number, also if its result was taken. *)
+PROCEDURE Status*(VAR rt: Runtime; id: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Find(rt, id);
+  IF i < 0 THEN status := Invalid ELSE status := rt.slots[i].state END
+RETURN status
+END Status;
+
+PROCEDURE Terminal(outcome: INTEGER): BOOLEAN;
+RETURN (outcome = Succeeded) OR (outcome = Failed) OR (outcome = Cancelled)
+END Terminal;
+
+(* The place of the task that has just this step to do, or -1. A copy of an earlier step does not count, even if the task runs again. *)
+PROCEDURE Doing(VAR rt: Runtime; step: Step): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := rt.running;
+  IF (rt.slots[i].state # Running) OR (rt.slots[i].id # step.id) OR (rt.slots[i].ticket # step.turn) THEN i := -1 END
+RETURN i
+END Doing;
+
+(** Whether the task of this step waits to be told how to go on. If so, Yield, Sleep, Await, Suspend or Complete can do it. *)
+PROCEDURE IsRunning*(VAR rt: Runtime; step: Step): BOOLEAN;
+RETURN Doing(rt, step) >= 0
+END IsRunning;
+
+(* One event per task at most. The loop therefore always has room to
+   enqueue a task which is not already scheduled. Admission stays atomic. *)
+PROCEDURE Create(VAR rt: Runtime; task: BOOLEAN; context: INTEGER; VAR id: INTEGER): INTEGER;
+VAR i, status, token, ticket: INTEGER;
+BEGIN
+  IF rt.capacity = 0 THEN status := Invalid
+  ELSIF rt.closing THEN status := Closed
+  ELSIF issued > Last - rt.capacity THEN status := Full
+  ELSIF rt.live = rt.capacity THEN IF rt.untaken > 0 THEN status := Untaken ELSE status := Full END
+  ELSE
+    IF rt.fresh < rt.capacity THEN i := rt.fresh ELSE i := rt.free END;
+    token := issued + 1; IF token < First THEN token := First END;
+    INC(token, (i - token) MOD rt.capacity);
+    IF task & (R.PostTicket(rt.loop, token, ticket) # R.Ok) THEN status := Full
+    ELSE
+      IF i = rt.fresh THEN INC(rt.fresh) ELSE rt.free := rt.slots[i].next END;
+      rt.slots[i].next := 0; issued := token; INC(rt.live);
+      rt.slots[i].id := token; rt.slots[i].task := task;
+      rt.slots[i].peer := 0; rt.slots[i].context := context;
+      rt.slots[i].ticket := ticket; rt.slots[i].value := 0;
+      IF task THEN rt.slots[i].state := Runnable ELSE rt.slots[i].state := Pending END;
+      id := token; status := Ok
+    END
+  END
+RETURN status
+END Create;
+
+(** Make a future, a result that comes later. Somebody must Resolve or Cancel it. Its result goes to the task that waits for it with Await, or
+    you get it with Take. Ok, Full, Untaken, Closed or Invalid. *)
+PROCEDURE Start*(VAR rt: Runtime; VAR future: INTEGER): INTEGER;
+RETURN Create(rt, FALSE, 0, future)
+END Start;
+
+(** Make a task. Next returns it with this context when its turn comes. When it has ended, get its result with Take, or its place stays
+    taken. Ok, Full, Untaken, Closed or Invalid. *)
+PROCEDURE Spawn*(VAR rt: Runtime; context: INTEGER; VAR task: INTEGER): INTEGER;
+RETURN Create(rt, TRUE, context, task)
+END Spawn;
+
+PROCEDURE Queue(VAR rt: Runtime; i: INTEGER): INTEGER;
+VAR status, ticket: INTEGER;
+BEGIN
+  IF R.PostTicket(rt.loop, rt.slots[i].id, ticket) = R.Ok THEN
+    rt.slots[i].state := Runnable; rt.slots[i].ticket := ticket; status := Ok
+  ELSE status := Full
+  END
+RETURN status
+END Queue;
+
+(*! Give other ready tasks a turn without waiting for a timer. *)
+(** Let the task of this step go on later, after the others that are ready, with the new context. Invalid if it is not Running. *)
+PROCEDURE Yield*(VAR rt: Runtime; step: Step; context: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Doing(rt, step); status := Invalid;
+  IF i >= 0 THEN
+    status := Queue(rt, i);
+    IF status = Ok THEN rt.slots[i].context := context END
+  END
+RETURN status
+END Yield;
+
+(** Let the task of this step go on at the time `deadline`, with the new context. It is a time, not a delay: AsyncIO.Later(100), or the time that you
+    gave to Next and 100000000 nanoseconds. Invalid if it is before FirstTime, as delays and contexts are, or if the task is not Running. *)
+PROCEDURE Sleep*(VAR rt: Runtime; step: Step; deadline, context: INTEGER): INTEGER;
+VAR i, status, ticket: INTEGER;
+BEGIN
+  i := Doing(rt, step); status := Invalid;
+  IF (i >= 0) & (deadline >= FirstTime) THEN
+    IF R.Schedule(rt.loop, step.id, deadline, ticket) = R.Ok THEN
+      rt.slots[i].context := context; rt.slots[i].ticket := ticket;
+      rt.slots[i].state := Sleeping; status := Ok
+    ELSE status := Full
+    END
+  END
+RETURN status
+END Sleep;
+
+(*! `outcome` comes before `value`. If you exchange them you get Invalid, unless the value happens to be 110, 111 or 112. *)
+(** Give a pending future its result. `outcome` is Succeeded, Failed or Cancelled, `value` any number. A task that waits for it can go on.
+    Invalid if it is not Pending: the first result stays. *)
+PROCEDURE Resolve*(VAR rt: Runtime; future, outcome, value: INTEGER): INTEGER;
+VAR i, t, status: INTEGER;
+BEGIN
+  i := Find(rt, future); status := Invalid;
+  IF (i >= 0) & (rt.slots[i].state = Pending) & Terminal(outcome) THEN
+    status := Ok;
+    IF rt.slots[i].peer # 0 THEN
+      t := Find(rt, rt.slots[i].peer); status := Queue(rt, t)
+    ELSE INC(rt.untaken)
+    END;
+    IF status = Ok THEN rt.slots[i].state := outcome; rt.slots[i].value := value END
+  END
+RETURN status
+END Resolve;
+
+(** Let the task of this step go on when a future has its result, with the new context. The step then holds the result, and the future is gone. If
+    it already has its result, the task goes on when its turn comes. Only one task can wait for a future, and a task cannot wait for a task.
+    Otherwise Invalid, also if you exchange future and context. *)
+PROCEDURE Await*(VAR rt: Runtime; step: Step; future, context: INTEGER): INTEGER;
+VAR t, f, status: INTEGER;
+BEGIN
+  t := Doing(rt, step); f := Find(rt, future); status := Invalid;
+  IF (t >= 0) & (f >= 0) & ~rt.slots[f].task & (rt.slots[f].peer = 0) THEN
+    IF rt.slots[f].state = Pending THEN rt.slots[t].state := Waiting; rt.slots[t].ticket := 0; status := Ok
+    ELSE status := Queue(rt, t); IF status = Ok THEN DEC(rt.untaken) END
+    END;
+    IF status = Ok THEN
+      rt.slots[t].context := context; rt.slots[t].peer := future; rt.slots[f].peer := step.id
+    END
+  END
+RETURN status
+END Await;
+
+(*! This is for libraries that connect something to a runtime. In your own program, Await a future: it can have its result before anybody waits. *)
+(** Let the task of this step rest until somebody calls Resume for it, then go on with the new context. Cancel ends it, as always. Invalid if it is
+    not Running. *)
+PROCEDURE Suspend*(VAR rt: Runtime; step: Step; context: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Doing(rt, step); status := Invalid;
+  IF i >= 0 THEN rt.slots[i].state := Waiting; rt.slots[i].ticket := 0; rt.slots[i].context := context; status := Ok END
+RETURN status
+END Suspend;
+
+(** Let a suspended task go on. Its step then holds `outcome`, which is Succeeded, Failed or Cancelled, and `value`, any number. Invalid if there is
+    no such task or it was not suspended, for example because it goes on already. *)
+PROCEDURE Resume*(VAR rt: Runtime; task, outcome, value: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Find(rt, task); status := Invalid;
+  IF (i >= 0) & (rt.slots[i].state = Waiting) & (rt.slots[i].peer = 0) & Terminal(outcome) THEN
+    status := Queue(rt, i);
+    IF status = Ok THEN rt.slots[i].next := outcome; rt.slots[i].value := value END
+  END
+RETURN status
+END Resume;
+
+PROCEDURE Drop(VAR rt: Runtime; i: INTEGER);
+BEGIN
+  rt.slots[i].id := 0; rt.slots[i].next := -1;
+  IF rt.free < 0 THEN rt.free := i ELSE rt.slots[rt.freeLast].next := i END;
+  rt.freeLast := i; DEC(rt.live)
+END Drop;
+
+(** The time at which the first sleeping task wants to go on, or -1 if none sleeps. When Next returns Empty, you can wait until then. Tasks that
+    are ready do not count. Closed or Invalid leave `deadline` unchanged. *)
+PROCEDURE NextDeadline*(VAR rt: Runtime; VAR deadline: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF rt.closing THEN status := Closed
+  ELSIF rt.capacity = 0 THEN status := Invalid
+  ELSE deadline := R.NextDeadline(rt.loop); status := Ok
+  END
+RETURN status
+END NextDeadline;
+
+PROCEDURE Dispatch(VAR rt: Runtime; now: INTEGER; VAR step: Step): INTEGER;
+VAR token, i, f, status: INTEGER;
+BEGIN
+  IF rt.closing THEN status := Closed
+  ELSIF (rt.capacity = 0) OR (now < FirstTime) THEN status := Invalid
+  ELSE
+    i := rt.running;
+    IF rt.slots[i].state = Running THEN
+      step.id := rt.slots[i].id; step.turn := rt.slots[i].ticket; step.context := rt.slots[i].context;
+      step.future := 0; step.outcome := 0; step.value := 0; status := Forgotten
+    ELSE
+      status := R.Next(rt.loop, now, token);
+      IF status = R.Ok THEN
+        i := Find(rt, token); rt.running := i;
+        step.id := token; step.turn := rt.slots[i].ticket; step.context := rt.slots[i].context;
+        step.future := rt.slots[i].peer; step.outcome := rt.slots[i].next; step.value := rt.slots[i].value;
+        IF step.future # 0 THEN
+          f := Find(rt, step.future);
+          step.outcome := rt.slots[f].state; step.value := rt.slots[f].value;
+          Drop(rt, f); rt.slots[i].peer := 0
+        END;
+        rt.slots[i].state := Running; rt.slots[i].next := 0; rt.slots[i].value := 0; status := Ok
+      ELSIF status = R.Empty THEN status := Empty
+      ELSE status := Invalid
+      END
+    END
+  END
+RETURN status
+END Dispatch;
+
+(*! With @oberon/async-io, call AsyncIO.Next and not this one, which would never look at the sockets. It says Invalid then. *)
+(** Take the next task that can go on at the time `now`. Ok: do the work that `step` names, then call exactly one of Yield, Sleep, Await or
+    Complete for it, before you call Next again; otherwise Next says Forgotten. `now` counts nanoseconds from FirstTime and must never go back. Empty:
+    nothing can go on now; if Active is 0 all is done, otherwise wait until NextDeadline or until you can Resolve a future. Closed after Shutdown. Invalid
+    if `now` went back or is before FirstTime. *)
+PROCEDURE Next*(VAR rt: Runtime; now: INTEGER; VAR step: Step): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF rt.reserved THEN status := Invalid ELSE status := Dispatch(rt, now, step) END
+RETURN status
+END Next;
+
+(** For libraries that have a Next of their own, because they wait for something more than the time: from now on Next says Invalid, so that nobody
+    calls it by mistake, and NextReserved gives the steps, until Release. Invalid if the runtime was never opened or is reserved already. *)
+PROCEDURE Reserve*(VAR rt: Runtime): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (rt.capacity = 0) OR rt.reserved THEN status := Invalid ELSE rt.reserved := TRUE; status := Ok END
+RETURN status
+END Reserve;
+
+(** End what Reserve began. Invalid if the runtime is not reserved. *)
+PROCEDURE Release*(VAR rt: Runtime): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF rt.reserved THEN rt.reserved := FALSE; status := Ok ELSE status := Invalid END
+RETURN status
+END Release;
+
+(** As Next, for the library that has reserved the runtime. Invalid if it is not reserved. *)
+PROCEDURE NextReserved*(VAR rt: Runtime; now: INTEGER; VAR step: Step): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF rt.reserved THEN status := Dispatch(rt, now, step) ELSE status := Invalid END
+RETURN status
+END NextReserved;
+
+(** End the task of this step. `outcome` is Succeeded, Failed or Cancelled, `value` any number. Its result stays until Take. Invalid if it is not
+    Running. *)
+PROCEDURE Complete*(VAR rt: Runtime; step: Step; outcome, value: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Doing(rt, step); status := Invalid;
+  IF (i >= 0) & Terminal(outcome) THEN
+    rt.slots[i].state := outcome; rt.slots[i].value := value; INC(rt.untaken); status := Ok
+  END
+RETURN status
+END Complete;
+
+(** End a task or a future before its time; its outcome is then Cancelled. A pending future that a cancelled task waited for is cancelled too, and
+    one that already had its result keeps it. Take the results of both. This does not undo or stop anything outside, such as a read that has
+    begun. Invalid if it has ended already. *)
+PROCEDURE Cancel*(VAR rt: Runtime; id: INTEGER): INTEGER;
+VAR i, f, status: INTEGER;
+BEGIN
+  i := Find(rt, id); status := Invalid;
+  IF (i >= 0) & ~Terminal(rt.slots[i].state) THEN
+    IF ~rt.slots[i].task THEN status := Resolve(rt, id, Cancelled, 0)
+    ELSIF (rt.slots[i].state = Running) OR (rt.slots[i].ticket = 0) OR (R.Cancel(rt.loop, rt.slots[i].ticket) = R.Ok) THEN
+      IF rt.slots[i].peer # 0 THEN
+        f := Find(rt, rt.slots[i].peer);
+        IF rt.slots[f].state = Pending THEN rt.slots[f].state := Cancelled END;
+        rt.slots[f].peer := 0; rt.slots[i].peer := 0; INC(rt.untaken)   (* the future can be taken now *)
+      END;
+      rt.slots[i].state := Cancelled; rt.slots[i].value := 0; rt.slots[i].ticket := 0; INC(rt.untaken); status := Ok
+    END
+  END
+RETURN status
+END Cancel;
+
+(** Get the result of a task or future that has ended, and free its place. Empty if it has not ended yet, Invalid if there is none with this
+    number or if it is a future that a task waits for. *)
+PROCEDURE Take*(VAR rt: Runtime; id: INTEGER; VAR result: Result): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Find(rt, id); status := Invalid;
+  IF (i >= 0) & (rt.slots[i].task OR (rt.slots[i].peer = 0)) THEN   (* The peer of a future is the task that waits for it. *)
+    IF Terminal(rt.slots[i].state) THEN
+      result.id := id; result.outcome := rt.slots[i].state;
+      result.value := rt.slots[i].value; Drop(rt, i); DEC(rt.untaken); status := Ok
+    ELSE status := Empty
+    END
+  END
+RETURN status
+END Take;
+
+(** End everything: tasks and futures that have no result are cancelled. Then call Drain until it returns Closed. Calling it again is Ok, Invalid
+    only before Open. *)
+PROCEDURE Shutdown*(VAR rt: Runtime): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  IF rt.capacity = 0 THEN status := Invalid
+  ELSIF rt.closing THEN status := Ok
+  ELSE
+    status := Ok;
+    FOR i := 0 TO rt.fresh - 1 DO
+      IF (rt.slots[i].id # 0) & rt.slots[i].task & ~Terminal(rt.slots[i].state) THEN
+        status := Cancel(rt, rt.slots[i].id);
+        ASSERT(status = Ok)
+      END
+    END;
+    FOR i := 0 TO rt.fresh - 1 DO
+      IF (rt.slots[i].id # 0) & (rt.slots[i].state = Pending) THEN
+        rt.slots[i].state := Cancelled; INC(rt.untaken)
+      END
+    END;
+    IF R.Shutdown(rt.loop) = R.Ok THEN rt.closing := TRUE; rt.drained := 0 ELSE status := Invalid END
+  END
+RETURN status
+END Shutdown;
+
+(** After Shutdown, take one result after another, in no promised order. Closed after the last one: then you can open the runtime again. Invalid
+    before Shutdown. *)
+PROCEDURE Drain*(VAR rt: Runtime; VAR result: Result): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~rt.closing THEN status := Invalid
+  ELSIF rt.live = 0 THEN status := Closed
+  ELSE
+    WHILE rt.slots[rt.drained].id = 0 DO INC(rt.drained) END;
+    status := Take(rt, rt.slots[rt.drained].id, result)
+  END
+RETURN status
+END Drain;
+END Async.

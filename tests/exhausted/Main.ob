@@ -1,0 +1,28 @@
+MODULE Main;
+IMPORT A := Async;
+
+(* This is built with a library whose last numbers come soon, `Last = 4294967306` and `LastOwner = 4` in src/Async.ob: 4 for tasks and futures
+   with 8 places, and 4 for runtimes.
+   When they are used up, admission answers Full, changes nothing, and work already admitted goes on. *)
+VAR rt, more: A.Runtime; last: ARRAY 4 OF A.Runtime;   (* too large for a procedure with --heap none *)
+
+PROCEDURE main(): INTEGER;
+VAR step: A.Step; result: A.Result; i, id, t, f: INTEGER;
+BEGIN
+  ASSERT(A.Open(rt, 8) = A.Ok); ASSERT(A.Spawn(rt, 0, t) = A.Ok);
+  FOR i := 2 TO 4 DO ASSERT(A.Start(rt, f) = A.Ok) END;
+  id := -7;
+  ASSERT((A.Start(rt, id) = A.Full) & (id = -7)); ASSERT((A.Spawn(rt, 0, id) = A.Full) & (id = -7)); ASSERT(A.Active(rt) = 4);
+  ASSERT(A.Next(rt, A.FirstTime, step) = A.Ok); ASSERT(A.Await(rt, step, f, 1) = A.Ok); ASSERT(A.Resolve(rt, f, A.Succeeded, 5) = A.Ok);
+  ASSERT((A.Next(rt, A.FirstTime, step) = A.Ok) & (step.value = 5)); ASSERT(A.Suspend(rt, step, 2) = A.Ok);
+  ASSERT(A.Next(rt, A.FirstTime, step) = A.Empty);
+  (* A free slot does not help, and neither does another runtime. *)
+  ASSERT(A.Start(rt, id) = A.Full);
+  FOR i := 0 TO 2 DO ASSERT(A.Open(last[i], 8) = A.Ok); ASSERT(A.Start(last[i], id) = A.Full) END;
+  (* Identities of runtimes run out too, but a runtime that has one can be opened again. *)
+  ASSERT(A.Open(more, 1) = A.Full); ASSERT(A.Identity(more) = 0); ASSERT(A.Spawn(more, 0, id) = A.Invalid);
+  ASSERT(A.Shutdown(last[0]) = A.Ok); ASSERT(A.Open(last[0], 8) = A.Ok);
+  ASSERT(A.Shutdown(rt) = A.Ok); i := 0; WHILE A.Drain(rt, result) = A.Ok DO INC(i) END; ASSERT(i = 3);
+  RETURN 0
+END main;
+END Main.

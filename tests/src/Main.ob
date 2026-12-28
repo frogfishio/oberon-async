@@ -1,0 +1,289 @@
+MODULE Main;
+IMPORT A := Async;
+
+CONST T = A.FirstTime;
+
+VAR current: A.Step;   (* what the last Next gave *)
+    rooms: ARRAY 10 OF A.Runtime;   (* too large for a procedure with --heap none *)
+
+(* The library wants the whole step of a task. These give it the last one, with a number that is right or wrong. *)
+PROCEDURE Yield(VAR rt: A.Runtime; task, context: INTEGER): INTEGER;
+VAR step: A.Step;
+BEGIN step := current; step.id := task
+RETURN A.Yield(rt, step, context)
+END Yield;
+
+PROCEDURE Sleep(VAR rt: A.Runtime; task, deadline, context: INTEGER): INTEGER;
+VAR step: A.Step;
+BEGIN step := current; step.id := task
+RETURN A.Sleep(rt, step, T + deadline, context)
+END Sleep;
+
+PROCEDURE Next(VAR rt: A.Runtime; now: INTEGER; VAR step: A.Step): INTEGER;
+VAR status: INTEGER;
+BEGIN status := A.Next(rt, T + now, step); current := step
+RETURN status
+END Next;
+
+PROCEDURE Await(VAR rt: A.Runtime; task, future, context: INTEGER): INTEGER;
+VAR step: A.Step;
+BEGIN step := current; step.id := task
+RETURN A.Await(rt, step, future, context)
+END Await;
+
+PROCEDURE Complete(VAR rt: A.Runtime; task, outcome, value: INTEGER): INTEGER;
+VAR step: A.Step;
+BEGIN step := current; step.id := task
+RETURN A.Complete(rt, step, outcome, value)
+END Complete;
+
+PROCEDURE Fair(VAR rt: A.Runtime);
+VAR step: A.Step; r: A.Result; a,b,c,f,g: INTEGER;
+BEGIN
+  f := 91; ASSERT(A.NextDeadline(rt,f) = A.Invalid); ASSERT(f = 91);
+  ASSERT(A.Open(rt,0) = A.Invalid);
+  ASSERT(A.Open(rt,3) = A.Ok);
+  ASSERT(A.Spawn(rt,10,a) = A.Ok);
+  ASSERT(A.Spawn(rt,20,b) = A.Ok);
+  ASSERT(A.Spawn(rt,30,c) = A.Ok);
+  f := -4; ASSERT((A.Start(rt,f) = A.Full) & (f = -4));
+  ASSERT((Next(rt,0,step) = A.Ok) & (step.id = a));
+  ASSERT(Yield(rt,a,11) = A.Ok);
+  ASSERT(Yield(rt,a,12) = A.Invalid);
+  ASSERT((Next(rt,0,step) = A.Ok) & (step.id = b));
+  ASSERT(Sleep(rt,b,10,21) = A.Ok);
+  ASSERT(A.NextDeadline(rt,f) = A.Ok); ASSERT(f = T + 10);
+  ASSERT((Next(rt,1,step) = A.Ok) & (step.id = c));
+  ASSERT(Complete(rt,c,A.Succeeded,42) = A.Ok);
+  ASSERT((A.Take(rt,c,r) = A.Ok) & (r.value = 42));
+  ASSERT((A.Take(rt,c,r) = A.Invalid) & (r.value = 42));
+  ASSERT((Next(rt,0,step) = A.Invalid) & (step.id = c));
+  ASSERT((Next(rt,2,step) = A.Ok) & (step.id = a) & (step.context = 11));
+  ASSERT(A.Start(rt,f) = A.Ok);
+  ASSERT(Await(rt,a,f,12) = A.Ok);
+  ASSERT(Next(rt,9,step) = A.Empty); ASSERT(A.Take(rt,a,r) = A.Empty);   (* it goes on later *)
+  ASSERT((Next(rt,10,step) = A.Ok) & (step.id = b) & (step.context = 21));
+  ASSERT(Await(rt,b,f,99) = A.Invalid);
+  ASSERT(A.Resolve(rt,f,A.Succeeded,77) = A.Ok);
+  ASSERT(A.Resolve(rt,f,A.Failed,88) = A.Invalid);
+  ASSERT(A.Take(rt,f,r) = A.Invalid);
+  ASSERT(Yield(rt,b,23) = A.Ok);
+  ASSERT((Next(rt,10,step) = A.Ok) & (step.id = a) & (step.context = 12));
+  ASSERT((step.future = f) & (step.value = 77) & (step.outcome = A.Succeeded));
+  ASSERT((A.Status(rt,f) = A.Invalid) & (A.Active(rt) = 2));
+  ASSERT((A.Start(rt,g) = A.Ok) & (g # f));
+  ASSERT(A.Resolve(rt,f,A.Failed,0) = A.Invalid);
+  ASSERT(A.Resolve(rt,g,A.Failed,13) = A.Ok);
+  ASSERT(Complete(rt,a,A.Succeeded,1) = A.Ok);
+  ASSERT((Next(rt,10,step) = A.Ok) & (step.id = b) & (step.context = 23)); ASSERT(Await(rt,b,g,22) = A.Ok);
+  ASSERT((Next(rt,10,step) = A.Ok) & (step.id = b) & (step.outcome = A.Failed) & (step.value = 13));
+  ASSERT(Complete(rt,b,A.Failed,13) = A.Ok);
+  ASSERT(A.Shutdown(rt) = A.Ok);
+  ASSERT((A.Take(rt,a,r) = A.Ok) & (r.value = 1));
+  ASSERT((A.Drain(rt,r) = A.Ok) & (r.id = b) & (r.value = 13));
+  ASSERT((A.Drain(rt,r) = A.Closed) & (A.Active(rt) = 0))
+END Fair;
+
+PROCEDURE Scope(VAR rt, other: A.Runtime);
+VAR t, f, x, y, z, fresh, count, flags: INTEGER;
+    step: A.Step; result: A.Result;
+BEGIN
+  ASSERT(A.Open(rt,5) = A.Ok);
+  ASSERT(A.Open(other,1) = A.Ok);
+  ASSERT(A.Start(other,fresh) = A.Ok);
+  ASSERT(A.Spawn(rt,1,t) = A.Ok);
+  ASSERT(A.Start(rt,f) = A.Ok);
+  ASSERT(A.Spawn(rt,2,x) = A.Ok);
+  ASSERT(A.Start(rt,y) = A.Ok);
+  ASSERT(A.Spawn(rt,3,z) = A.Ok);
+  ASSERT(A.Resolve(rt,fresh,A.Succeeded,1) = A.Invalid);
+  ASSERT(Next(rt,0,step) = A.Ok);
+  ASSERT(Await(rt,t,f,11) = A.Ok);
+  ASSERT(Next(rt,0,step) = A.Ok);
+  ASSERT(Await(rt,x,y,21) = A.Ok);
+  ASSERT(A.Resolve(rt,y,A.Succeeded,44) = A.Ok);
+  ASSERT(Next(rt,0,step) = A.Ok);
+  ASSERT(Sleep(rt,z,999,31) = A.Ok);
+  ASSERT(A.Status(rt,t) = A.Waiting);
+  ASSERT(A.Drain(rt,result) = A.Invalid);
+  ASSERT(A.Shutdown(rt) = A.Ok); ASSERT(A.Shutdown(rt) = A.Ok);
+  ASSERT(A.Open(rt,5) = A.Invalid);
+  ASSERT(A.Resolve(rt,f,A.Succeeded,99) = A.Invalid);
+  ASSERT(A.Cancel(rt,t) = A.Invalid);
+  ASSERT(A.Spawn(rt,4,fresh) = A.Closed);
+  ASSERT(Next(rt,1000,step) = A.Closed);
+  WHILE A.Drain(rt,result) = A.Ok DO
+    IF result.id = y THEN
+      ASSERT((result.outcome = A.Succeeded) & (result.value = 44)); INC(flags)
+    ELSE ASSERT(result.outcome = A.Cancelled)
+    END;
+    ASSERT(A.Take(rt,result.id,result) = A.Invalid);
+    INC(count)
+  END;
+  ASSERT((count = 5) & (flags = 1) & (A.Active(rt) = 0));
+  ASSERT(A.Open(rt,1) = A.Ok); ASSERT(A.Start(rt,x) = A.Ok);
+  ASSERT((x # f) & (A.Resolve(rt,f,A.Succeeded,0) = A.Invalid));
+  ASSERT(A.Cancel(rt,x) = A.Ok);
+  ASSERT((A.Take(rt,x,result) = A.Ok) & (result.outcome = A.Cancelled));
+  ASSERT(A.Shutdown(rt) = A.Ok);
+  ASSERT(A.Shutdown(other) = A.Ok); ASSERT(A.Drain(other,result) = A.Ok)
+END Scope;
+
+(* A runtime gets one identity at its first Open and keeps it. *)
+PROCEDURE Owners(VAR one, two: A.Runtime);
+VAR mine, i: INTEGER; r: A.Result;
+BEGIN
+  ASSERT(A.Identity(one) = 0);
+  ASSERT(A.Open(one,A.MaxCapacity + 1) = A.Invalid); ASSERT(A.Identity(one) = 0);
+  ASSERT(A.Open(one,A.MaxCapacity) = A.Ok); mine := A.Identity(one); ASSERT(mine > 0);
+  ASSERT(A.Open(two,1) = A.Ok); ASSERT((A.Identity(two) > 0) & (A.Identity(two) # mine));
+  ASSERT(A.Shutdown(one) = A.Ok); ASSERT(A.Identity(one) = mine);
+  ASSERT(A.Open(one,1) = A.Ok); ASSERT(A.Identity(one) = mine);
+  (* Before the first Open there is nothing to do, and nothing to shut down. *)
+  ASSERT(A.Shutdown(two) = A.Ok); ASSERT(A.Drain(two,r) = A.Closed)
+END Owners;
+
+(* Cancelling: a future wakes its waiter, a task gives its future back, and what has already ended stays as it is. *)
+PROCEDURE Stopping(VAR rt: A.Runtime);
+VAR s: A.Step; r: A.Result; t, u, f, g: INTEGER;
+BEGIN
+  ASSERT(A.Shutdown(rt) = A.Invalid); ASSERT(Next(rt,0,s) = A.Invalid); ASSERT(A.Spawn(rt,0,t) = A.Invalid);
+  ASSERT(A.Open(rt,4) = A.Ok);
+  ASSERT(A.Spawn(rt,1,t) = A.Ok); ASSERT(A.Start(rt,f) = A.Ok);
+  ASSERT(Next(rt,5,s) = A.Ok); ASSERT(Await(rt,t,f,2) = A.Ok);
+  ASSERT(A.Cancel(rt,f) = A.Ok);
+  ASSERT((Next(rt,5,s) = A.Ok) & (s.id = t) & (s.context = 2) & (s.future = f) & (s.outcome = A.Cancelled));
+  (* A result that came before the cancellation is kept, and can be collected by itself. *)
+  ASSERT(A.Start(rt,g) = A.Ok); ASSERT(Await(rt,t,g,3) = A.Ok);
+  ASSERT(A.Resolve(rt,g,A.Failed,6) = A.Ok); ASSERT(A.Take(rt,g,r) = A.Invalid);
+  ASSERT(A.Cancel(rt,t) = A.Ok);
+  ASSERT(Next(rt,5,s) = A.Empty);
+  ASSERT((A.Take(rt,g,r) = A.Ok) & (r.outcome = A.Failed) & (r.value = 6));
+  ASSERT((A.Take(rt,t,r) = A.Ok) & (r.outcome = A.Cancelled) & (r.value = 0));
+  (* A future that was not settled is cancelled with its task. *)
+  ASSERT(A.Spawn(rt,4,t) = A.Ok); ASSERT(A.Start(rt,f) = A.Ok);
+  ASSERT(Next(rt,5,s) = A.Ok); ASSERT(Await(rt,t,f,5) = A.Ok); ASSERT(A.Cancel(rt,t) = A.Ok);
+  ASSERT(A.Resolve(rt,f,A.Succeeded,1) = A.Invalid);
+  ASSERT((A.Take(rt,f,r) = A.Ok) & (r.outcome = A.Cancelled));
+  (* A cancelled sleeper never wakes. *)
+  ASSERT(A.Spawn(rt,6,u) = A.Ok); ASSERT(Next(rt,5,s) = A.Ok); ASSERT(Sleep(rt,u,7,7) = A.Ok);
+  ASSERT(A.Cancel(rt,u) = A.Ok); ASSERT(A.Cancel(rt,u) = A.Invalid);
+  ASSERT(Next(rt,99,s) = A.Empty); ASSERT((A.NextDeadline(rt,f) = A.Ok) & (f = -1));
+  ASSERT(A.Shutdown(rt) = A.Ok); f := 91; ASSERT((A.NextDeadline(rt,f) = A.Closed) & (f = 91));
+  WHILE A.Drain(rt,r) = A.Ok DO END
+END Stopping;
+
+(* All places, and what a wrong argument leaves alone. *)
+PROCEDURE Bounds(VAR rt: A.Runtime);
+VAR s: A.Step; r: A.Result; i, t, first, f: INTEGER;
+BEGIN
+  ASSERT(A.Open(rt,A.MaxCapacity) = A.Ok); ASSERT(A.Spawn(rt,0,first) = A.Ok);
+  FOR i := 1 TO A.MaxCapacity - 1 DO ASSERT(A.Spawn(rt,i,t) = A.Ok); ASSERT(t = first + i) END;
+  ASSERT((A.Spawn(rt,1,t) = A.Full) & (t = first + A.MaxCapacity - 1));
+  FOR i := 0 TO A.MaxCapacity - 1 DO ASSERT((Next(rt,0,s) = A.Ok) & (s.context = i)); ASSERT(Yield(rt,s.id,i) = A.Ok) END;
+  ASSERT((Next(rt,0,s) = A.Ok) & (s.id = first));
+  ASSERT(Sleep(rt,first,-1,9) = A.Invalid); ASSERT(A.Status(rt,first) = A.Running);
+  ASSERT(Complete(rt,first,A.Pending,9) = A.Invalid); ASSERT(A.Status(rt,first) = A.Running);
+  ASSERT((Complete(rt,first,A.Succeeded,8) = A.Ok) & (A.Take(rt,first,r) = A.Ok)); ASSERT(A.Start(rt,f) = A.Ok);
+  ASSERT(A.Resolve(rt,f,A.Running,9) = A.Invalid); ASSERT(A.Status(rt,f) = A.Pending);
+  ASSERT((A.Take(rt,f,r) = A.Empty) & (r.value = 8));
+  ASSERT(A.Shutdown(rt) = A.Ok); i := 0; WHILE A.Drain(rt,r) = A.Ok DO INC(i) END; ASSERT(i = A.MaxCapacity)
+END Bounds;
+
+(* A context in the place of a future is noticed, and so is a value in the place of an outcome. *)
+PROCEDURE Exchanged(VAR rt: A.Runtime);
+VAR step, stale: A.Step; r: A.Result; t, f, i: INTEGER;
+BEGIN
+  ASSERT(A.Open(rt,3) = A.Ok); ASSERT(A.Spawn(rt,1,t) = A.Ok); ASSERT(A.Start(rt,f) = A.Ok);
+  ASSERT(Next(rt,0,step) = A.Ok);
+  FOR i := -1 TO 400000 DO ASSERT(A.Await(rt,step,i,f) = A.Invalid) END;   (* future and context *)
+  FOR i := -1 TO 109 DO ASSERT(A.Resolve(rt,f,i,A.Succeeded) = A.Invalid); ASSERT(A.Complete(rt,step,i,A.Failed) = A.Invalid) END;
+  ASSERT(A.Status(rt,t) = A.Running); ASSERT(A.Status(rt,f) = A.Pending);
+  (* An old step cannot be used again. *)
+  stale := step; ASSERT(A.Await(rt,step,f,2) = A.Ok); ASSERT(A.Yield(rt,stale,3) = A.Invalid);
+  (* Not even when the task runs again. *)
+  ASSERT(A.Resolve(rt,f,A.Succeeded,1) = A.Ok); ASSERT(Next(rt,0,step) = A.Ok); ASSERT(step.id = t);
+  ASSERT(A.Yield(rt,stale,3) = A.Invalid);   (* the step of an earlier turn *)
+  ASSERT(A.Sleep(rt,stale,T,3) = A.Invalid); ASSERT(A.Suspend(rt,stale,3) = A.Invalid); ASSERT(A.Complete(rt,stale,A.Failed,3) = A.Invalid);
+  ASSERT(A.Start(rt,f) = A.Ok); ASSERT(A.Await(rt,stale,f,3) = A.Invalid);
+  ASSERT(~A.IsRunning(rt,stale)); ASSERT(A.IsRunning(rt,step));
+  (* The step that comes with Forgotten can be used. *)
+  ASSERT(Next(rt,0,stale) = A.Forgotten);   (* nobody said how it goes on *)
+  ASSERT(A.Yield(rt,stale,4) = A.Ok); ASSERT(~A.IsRunning(rt,step));
+  ASSERT(Next(rt,0,step) = A.Ok); ASSERT(A.Cancel(rt,t) = A.Ok); ASSERT(A.Yield(rt,step,5) = A.Invalid);
+  ASSERT(A.Shutdown(rt) = A.Ok); WHILE A.Drain(rt,r) = A.Ok DO END
+END Exchanged;
+
+(* A task rests until somebody lets it go on, once. *)
+PROCEDURE Rest(VAR rt: A.Runtime);
+VAR step, other: A.Step; r: A.Result; t, u, f, i: INTEGER;
+BEGIN
+  ASSERT(A.Open(rt,3) = A.Ok); ASSERT(A.Spawn(rt,1,t) = A.Ok); ASSERT(A.Suspend(rt,step,2) = A.Invalid);
+  ASSERT(A.Resume(rt,t,A.Succeeded,0) = A.Invalid);   (* it does not rest *)
+  ASSERT(Next(rt,0,step) = A.Ok); ASSERT(A.Suspend(rt,step,2) = A.Ok); ASSERT(A.Status(rt,t) = A.Waiting);
+  ASSERT(A.Suspend(rt,step,3) = A.Invalid); ASSERT(Next(rt,1,other) = A.Empty);
+  ASSERT(A.Resume(rt,t,5,A.Failed) = A.Invalid);   (* outcome and value *)
+  ASSERT(A.Resume(rt,t,A.Failed,77) = A.Ok); ASSERT(A.Resume(rt,t,A.Succeeded,78) = A.Invalid);
+  ASSERT(Next(rt,2,step) = A.Ok); ASSERT((step.id = t) & (step.context = 2) & (step.outcome = A.Failed) & (step.value = 77) & (step.future = 0));
+  ASSERT(A.Sleep(rt,step,T+3,4) = A.Ok);
+  ASSERT(A.Resume(rt,t,A.Succeeded,0) = A.Invalid);   (* it sleeps *)
+  ASSERT(Next(rt,2,step) = A.Empty); ASSERT(Next(rt,3,step) = A.Ok);
+  ASSERT((step.context = 4) & (step.outcome = 0) & (step.value = 0));   (* told only once *)
+  (* Resume is not for a task that waits for a future, nor for a future. *)
+  ASSERT(A.Start(rt,f) = A.Ok); ASSERT(A.Await(rt,step,f,5) = A.Ok);
+  ASSERT(A.Resume(rt,t,A.Succeeded,0) = A.Invalid);   (* it waits for a future *)
+  ASSERT(A.Resume(rt,f,A.Succeeded,0) = A.Invalid); ASSERT(A.Resolve(rt,f,A.Succeeded,6) = A.Ok);
+  ASSERT(Next(rt,3,step) = A.Ok); ASSERT(step.value = 6); ASSERT(A.Suspend(rt,step,7) = A.Ok);
+  ASSERT(A.Cancel(rt,t) = A.Ok);
+  ASSERT(A.Resume(rt,t,A.Succeeded,0) = A.Invalid); ASSERT(A.Take(rt,t,r) = A.Ok); ASSERT(r.outcome = A.Cancelled);   (* it has ended *)
+  (* A place that a resumed task leaves is as good as new. *)
+  ASSERT(A.Spawn(rt,8,u) = A.Ok); ASSERT(Next(rt,3,step) = A.Ok); ASSERT(A.Suspend(rt,step,9) = A.Ok);
+  (* Nor does an old number reach a task that rests in the same place now. *)
+  FOR i := 1 TO 7 DO
+    t := u; ASSERT(A.Cancel(rt,u) = A.Ok); ASSERT(A.Take(rt,u,r) = A.Ok);
+    ASSERT(A.Spawn(rt,8,u) = A.Ok); ASSERT(Next(rt,3,step) = A.Ok); ASSERT(A.Suspend(rt,step,9) = A.Ok);
+    ASSERT(A.Resume(rt,t,A.Succeeded,0) = A.Invalid); ASSERT(A.Status(rt,u) = A.Waiting);
+    IF i MOD 3 = 0 THEN ASSERT(A.Resume(rt,u - 3,A.Succeeded,0) = A.Invalid) END   (* the same place *)
+  END;
+  ASSERT(A.Shutdown(rt) = A.Ok); ASSERT(A.Drain(rt,r) = A.Ok); ASSERT((r.id = u) & (r.outcome = A.Cancelled)); ASSERT(A.Drain(rt,r) = A.Closed)
+END Rest;
+
+(* Mistakes that would otherwise be silent. *)
+PROCEDURE Loud(VAR rt: A.Runtime);
+VAR step, bad: A.Step; r: A.Result; a, b, f, k: INTEGER;
+BEGIN
+  ASSERT(A.Reserve(rt) = A.Invalid); ASSERT(A.Open(rt,2) = A.Ok); ASSERT(A.Spawn(rt,1,a) = A.Ok); ASSERT(A.Spawn(rt,2,b) = A.Ok);
+  ASSERT(A.Next(rt,0,step) = A.Invalid); ASSERT(A.Next(rt,T-1,step) = A.Invalid);   (* the time of another clock *)
+  ASSERT((A.Next(rt,T,step) = A.Ok) & (step.id = a)); ASSERT(A.Sleep(rt,step,3,T+5) = A.Invalid);   (* deadline and context *)
+  ASSERT(A.Start(rt,f) = A.Full);
+  FOR k := 0 TO 1 DO
+    bad.outcome := 7; bad.value := 8; bad.future := 9;
+    ASSERT(Next(rt,k,bad) = A.Forgotten);   (* the step was not answered *)
+    ASSERT((bad.id = a) & (bad.context = 1) & (bad.outcome = 0) & (bad.value = 0) & (bad.future = 0))
+  END;
+  ASSERT(A.Complete(rt,step,A.Succeeded,4) = A.Ok); f := -4;
+  ASSERT((A.Start(rt,f) = A.Untaken) & (A.Spawn(rt,3,f) = A.Untaken) & (f = -4));   (* a task that has ended *)
+  ASSERT(A.Take(rt,a,r) = A.Ok); ASSERT(A.Start(rt,f) = A.Ok); ASSERT(A.Start(rt,a) = A.Full);
+  ASSERT(A.Resolve(rt,f,A.Succeeded,5) = A.Ok); ASSERT(A.Start(rt,a) = A.Untaken);   (* a future that has its result *)
+  ASSERT((Next(rt,1,step) = A.Ok) & (step.id = b)); ASSERT(A.Await(rt,step,f,6) = A.Ok);
+  ASSERT(A.Start(rt,a) = A.Full);   (* its task gets the result *)
+  ASSERT(A.Cancel(rt,b) = A.Ok); ASSERT(A.Take(rt,b,r) = A.Ok); ASSERT(A.Spawn(rt,7,b) = A.Ok);
+  ASSERT(A.Start(rt,a) = A.Untaken); ASSERT((A.Take(rt,f,r) = A.Ok) & (r.value = 5)); ASSERT(A.Start(rt,f) = A.Ok);
+  ASSERT(A.Start(rt,a) = A.Full);   (* everything was taken *)
+  (* Somebody else gives the steps. *)
+  ASSERT(A.NextReserved(rt,T+1,step) = A.Invalid); ASSERT(A.Release(rt) = A.Invalid);
+  ASSERT(A.Reserve(rt) = A.Ok); ASSERT(A.Reserve(rt) = A.Invalid);
+  ASSERT(Next(rt,1,step) = A.Invalid);   (* it is reserved *)
+  ASSERT((A.NextReserved(rt,T+1,step) = A.Ok) & (step.id = b)); ASSERT(A.Release(rt) = A.Ok); ASSERT(Next(rt,1,bad) = A.Forgotten);
+  ASSERT(A.Suspend(rt,step,8) = A.Ok); ASSERT(Next(rt,1,step) = A.Empty);
+  ASSERT(A.Shutdown(rt) = A.Ok); WHILE A.Drain(rt,r) = A.Ok DO END;
+  ASSERT(A.Open(rt,1) = A.Ok); ASSERT(A.Start(rt,f) = A.Ok); ASSERT(A.Start(rt,f) = A.Full)   (* nothing is left of before *)
+END Loud;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Fair(rooms[0]); Scope(rooms[1], rooms[2]); Owners(rooms[3], rooms[4]); Stopping(rooms[5]);
+  Bounds(rooms[6]); Exchanged(rooms[7]); Rest(rooms[8]); Loud(rooms[9])
+RETURN 0
+END main;
+END Main.

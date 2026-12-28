@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/async"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Runs many cooperative tasks in one process, with futures, timers and cancellation, in fixed memory."
+keywords = ["oberon", "oberon-07z", "async", "tasks", "futures", "scheduler", "cancellation", "timers"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/reactor" = "^1.0.0"
