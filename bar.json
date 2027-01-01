@@ -1,0 +1,650 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "RENEW",
+      "statement": "Local renewal preserves claims, deadlines, fresh identities and the route chain at full capacity.",
+      "clients": [
+        "external",
+        "paged"
+      ],
+      "faults": [
+        "renew-key",
+        "renew-claim",
+        "renew-due",
+        "renew-chain"
+      ]
+    },
+    {
+      "id": "TAKE",
+      "statement": "TakeResult pairs event and producer, protects waiter claims and consumes a terminal receipt exactly once.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "pairing",
+        "claim",
+        "receipt",
+        "consumed"
+      ]
+    },
+    {
+      "id": "LOCAL",
+      "statement": "Local stop settlement preserves the first cause, caller budget and external cleanup barrier.",
+      "clients": [
+        "external",
+        "paged"
+      ],
+      "faults": [
+        "prefix",
+        "barrier",
+        "winner",
+        "expiry-winner",
+        "destination"
+      ]
+    },
+    {
+      "id": "LATE",
+      "statement": "Future resolution after await wakes the waiter with its value.",
+      "clients": [
+        "self",
+        "demo"
+      ],
+      "faults": [
+        "late"
+      ]
+    },
+    {
+      "id": "EARLY",
+      "statement": "Future resolution before await schedules the waiter.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "early"
+      ]
+    },
+    {
+      "id": "TIMER",
+      "statement": "Sleeping tasks resume at their deadline with their continuation.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "timer"
+      ]
+    },
+    {
+      "id": "CANCEL",
+      "statement": "Cancellation settles pending futures.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "cancel"
+      ]
+    },
+    {
+      "id": "DRAIN",
+      "statement": "Shutdown preserves cancelled work for collection.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "drain"
+      ]
+    },
+    {
+      "id": "STALE",
+      "statement": "Collected identities cannot be reused.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "stale"
+      ]
+    },
+    {
+      "id": "X01",
+      "statement": "Rollback returns the reserved timer and membership.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "x01"
+      ]
+    },
+    {
+      "id": "X02",
+      "statement": "A sealed group joins after cleanup in either wait order.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "x02"
+      ]
+    },
+    {
+      "id": "X03",
+      "statement": "Ancestor cancellation immediately prevents effects.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "x03"
+      ]
+    },
+    {
+      "id": "X04",
+      "statement": "Duplicate settlement cannot replace the first outcome.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "x04"
+      ]
+    },
+    {
+      "id": "X05",
+      "statement": "An old producer cannot affect a reopened or foreign context.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "x05"
+      ]
+    },
+    {
+      "id": "X06",
+      "statement": "A deadline wins over fresh readiness at the same instant.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "x06"
+      ]
+    },
+    {
+      "id": "X07",
+      "statement": "A waiter timeout leaves the producer live.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "x07"
+      ]
+    },
+    {
+      "id": "X08",
+      "statement": "The original binding retains cleanup ownership through shutdown.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "x08"
+      ]
+    },
+    {
+      "id": "OWNER",
+      "statement": "Only the attached driver can dispatch a hosted context.",
+      "clients": [
+        "external"
+      ],
+      "faults": [
+        "owner"
+      ]
+    },
+    {
+      "id": "DIRECTORY",
+      "statement": "External slots remain independent beyond the direct page directory, including task-offset timers and slot reuse.",
+      "clients": [
+        "directory"
+      ],
+      "faults": [
+        "overflow"
+      ]
+    },
+    {
+      "id": "PAGES",
+      "statement": "A live route stays unique across operation pages.",
+      "clients": [
+        "paged"
+      ],
+      "faults": [
+        "pages",
+        "page-switch"
+      ]
+    },
+    {
+      "id": "BOUNDARY",
+      "statement": "Ten thousand armed deadlines keep global ticket order across pages and preserve their ticket when moved.",
+      "clients": [
+        "paged"
+      ],
+      "faults": [
+        "exact",
+        "untimed",
+        "run-ticket",
+        "run-visible",
+        "run-restore"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized",
+        "debug-heap-free",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "demo",
+      "package": "tests",
+      "main": "tests/demo.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "debug-heap-free",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "external",
+      "package": "tests/external",
+      "profiles": [
+        "debug",
+        "optimized",
+        "debug-heap-free",
+        "heap-free",
+        "native-heap"
+      ]
+    },
+    {
+      "id": "directory",
+      "package": "tests/directory",
+      "profiles": [
+        "native-heap"
+      ]
+    },
+    {
+      "id": "paged",
+      "package": "tests/paged",
+      "profiles": [
+        "debug",
+        "optimized",
+        "native-heap"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "destination",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "fresh.generation := old.generation",
+      "new": "fresh.generation := 0",
+      "caught": {
+        "at": "(* destination *)"
+      }
+    },
+    {
+      "id": "renew-key",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "INC(serial); fresh.key := serial;",
+      "new": "fresh.key := old.key;",
+      "caught": {
+        "at": "(* renew-key *)"
+      }
+    },
+    {
+      "id": "renew-claim",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "ELSIF old.waiter # 0 THEN rc := Busy",
+      "new": "ELSIF FALSE THEN rc := Busy",
+      "caught": {
+        "at": "(* renew-claim *)"
+      }
+    },
+    {
+      "id": "renew-due",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "fresh.due := Earlier(deadline,c.groups[g.slot].due)",
+      "new": "fresh.due := deadline",
+      "caught": {
+        "at": "(* renew-due *)"
+      }
+    },
+    {
+      "id": "renew-chain",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "fresh.chain := old.chain",
+      "new": "fresh.chain := 0",
+      "caught": {
+        "at": "(* renew-chain *)"
+      }
+    },
+    {
+      "id": "pairing",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "(e.slot # p.slot) OR (e.key # p.key)",
+      "new": "(e.slot # p.slot)",
+      "caught": {
+        "at": "(* pairing *)"
+      }
+    },
+    {
+      "id": "claim",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "ELSIF cell.waiter # 0 THEN rc := Busy\n  ELSE\n    result := cell.result;",
+      "new": "ELSIF FALSE THEN rc := Busy\n  ELSE\n    result := cell.result;",
+      "caught": {
+        "at": "(* claim *)"
+      }
+    },
+    {
+      "id": "receipt",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "result := cell.result;\n    FreeCell(c,p.slot,cell);",
+      "new": "result := cell.result; result.reason := 0;\n    FreeCell(c,p.slot,cell);",
+      "caught": {
+        "at": "(* receipt *)"
+      }
+    },
+    {
+      "id": "consumed",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "FreeCell(c,p.slot,cell); DEC(c.retained)\n  END\nRETURN rc END TakeResult;",
+      "new": "DEC(c.retained)\n  END\nRETURN rc END TakeResult;",
+      "caught": {
+        "at": "(* consumed *)"
+      }
+    },
+    {
+      "id": "prefix",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "(n < limit) & (i # 0) & ~blocked",
+      "new": "(n < limit-1) & (i # 0) & ~blocked",
+      "caught": {
+        "at": "(* prefix *)"
+      }
+    },
+    {
+      "id": "barrier",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "IF ~cell.local THEN blocked := TRUE",
+      "new": "IF FALSE THEN blocked := TRUE",
+      "caught": {
+        "at": "(* barrier *)"
+      }
+    },
+    {
+      "id": "expiry-winner",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "IF Stopping(c,cell.group) THEN LinkStop(c,token,Cancelled,cell)",
+      "new": "IF Stopping(c,cell.group) THEN LinkStop(c,token,TimedOut,cell)",
+      "caught": {
+        "at": "(* expiry-winner *)"
+      }
+    },
+    {
+      "id": "winner",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "Complete(c,i,cell,cell.cause,0,page)",
+      "new": "Complete(c,i,cell,Cancelled,0,page)",
+      "caught": {
+        "at": "(* winner *)"
+      }
+    },
+    {
+      "id": "late",
+      "file": "src/Async.ob",
+      "client": "self",
+      "old": "IF status = Ok THEN rt.slots[i].state := outcome; rt.slots[i].value := value END",
+      "new": "IF status = Ok THEN rt.slots[i].state := outcome; rt.slots[i].value := 0 END",
+      "caught": {
+        "at": "(step.future = f) & (step.value = 77) & (step.outcome = A.Succeeded)"
+      }
+    },
+    {
+      "id": "early",
+      "file": "src/Async.ob",
+      "client": "self",
+      "old": "ELSE status := Queue(rt, t)\n    END",
+      "new": "ELSE status := Invalid\n    END",
+      "caught": {
+        "at": "A.Await(rt,b,g,22) = A.Ok"
+      }
+    },
+    {
+      "id": "timer",
+      "file": "src/Async.ob",
+      "client": "self",
+      "old": "rt.slots[i].context := context; rt.slots[i].ticket := ticket;",
+      "new": "rt.slots[i].context := 0; rt.slots[i].ticket := ticket;",
+      "caught": {
+        "at": "(A.Next(rt,10,step) = A.Ok) & (step.id = b) & (step.context = 21)"
+      }
+    },
+    {
+      "id": "cancel",
+      "file": "src/Async.ob",
+      "client": "self",
+      "old": "status := Resolve(rt, id, Cancelled, 0)",
+      "new": "status := Resolve(rt, id, Failed, 0)",
+      "caught": {
+        "at": "(A.Take(rt,x,result) = A.Ok) & (result.outcome = A.Cancelled)"
+      }
+    },
+    {
+      "id": "drain",
+      "file": "src/Async.ob",
+      "client": "self",
+      "old": "IF rt.slots[f].state = Pending THEN rt.slots[f].state := Cancelled END",
+      "new": "IF rt.slots[f].state = Pending THEN rt.slots[f].state := Failed END",
+      "caught": {
+        "at": "ELSE ASSERT(result.outcome = A.Cancelled)"
+      }
+    },
+    {
+      "id": "stale",
+      "file": "src/Async.ob",
+      "client": "self",
+      "old": "BEGIN rt.slots[i].id := 0; DEC(rt.live)",
+      "new": "BEGIN DEC(rt.live)",
+      "caught": {
+        "at": "(A.Take(rt,c,r) = A.Invalid) & (r.value = 42)"
+      }
+    },
+    {
+      "id": "x01",
+      "file": "src/Async/Structured.ob",
+      "client": "external",
+      "old": "DEC(c.active); FreeCell(c,p.slot,cell)",
+      "new": "FreeCell(c,p.slot,cell)",
+      "caught": {
+        "at": "(* X01 *)"
+      }
+    },
+    {
+      "id": "x02",
+      "file": "src/Async/Structured.ob",
+      "client": "external",
+      "old": "c.groups[i].joined := TRUE",
+      "new": "c.groups[i].joined := FALSE",
+      "caught": {
+        "at": "(* X02 *)"
+      }
+    },
+    {
+      "id": "x03",
+      "file": "src/Async/Structured.ob",
+      "client": "external",
+      "old": "IF Stopping(c,x.group) THEN StopOne",
+      "new": "IF FALSE THEN StopOne",
+      "caught": {
+        "at": "(* X03 *)"
+      }
+    },
+    {
+      "id": "x04",
+      "file": "src/Async/Structured.ob",
+      "client": "external",
+      "old": "ELSIF cell.phase # Live THEN rc := Busy\n  ELSIF (outcome < Succeeded)",
+      "new": "ELSIF cell.phase # Live THEN rc := Ok\n  ELSIF (outcome < Succeeded)",
+      "caught": {
+        "at": "(* X04 *)"
+      }
+    },
+    {
+      "id": "x05",
+      "file": "src/Async/Structured.ob",
+      "client": "external",
+      "old": "IF ~LoadProducer(c,p,cell) THEN rc := Stale\n  ELSIF cell.phase # Live THEN rc := Busy\n  ELSIF now <",
+      "new": "IF ~LoadProducer(c,p,cell) & (p.key = 0) THEN rc := Stale\n  ELSIF cell.phase # Live THEN rc := Busy\n  ELSIF now <",
+      "caught": {
+        "at": "(* X05 *)"
+      }
+    },
+    {
+      "id": "x06",
+      "file": "src/Async/Structured.ob",
+      "client": "external",
+      "old": "ELSIF Due(x.due,c.now)",
+      "new": "ELSIF Due(x.due,c.now-1)",
+      "caught": {
+        "at": "(* X06 *)"
+      }
+    },
+    {
+      "id": "x07",
+      "file": "src/Async/Structured.ob",
+      "client": "external",
+      "old": "Due(c.jobs[i].until,c.now) THEN cause := TimedOut",
+      "new": "Due(c.jobs[i].until,c.now) THEN cause := Cancelled",
+      "caught": {
+        "at": "(* X07 *)"
+      }
+    },
+    {
+      "id": "x08",
+      "file": "src/Async/Structured.ob",
+      "client": "external",
+      "old": "IF ~Bound(c,b) THEN rc := Stale\n  ELSIF c.sources[b.slot].refs",
+      "new": "IF b.key = 0 THEN rc := Stale\n  ELSIF c.sources[b.slot].refs",
+      "caught": {
+        "at": "(* X08 *)"
+      }
+    },
+    {
+      "id": "owner",
+      "client": "external",
+      "file": "src/Async/Structured.ob",
+      "old": "IF c.driver # 0 THEN rc := Busy ELSE rc := Pump",
+      "new": "IF FALSE THEN rc := Busy ELSE rc := Pump",
+      "caught": {
+        "at": "(* owner *)"
+      }
+    },
+    {
+      "id": "page-switch",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "p := PageAt(c,i); x := p.cells",
+      "new": "p := PageAt(c,R.MaxCapacity+1); x := p.cells",
+      "caught": {
+        "at": "(* page-identity *)"
+      }
+    },
+    {
+      "id": "overflow",
+      "client": "directory",
+      "file": "src/Async/Structured.ob",
+      "old": "p := Overflow(p,n DIV Direct)",
+      "new": "p := Overflow(p,0)",
+      "caught": {
+        "at": "(* all-slots *)"
+      }
+    },
+    {
+      "id": "pages",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "(y.source = b.slot) & (y.route = route)",
+      "new": "FALSE",
+      "caught": {
+        "at": "(* pages *)"
+      }
+    },
+    {
+      "id": "untimed",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "(c.armed = 0) & (c.cursor = 0) & (c.join = 0) THEN k := 3",
+      "new": "(c.armed = 0) & (c.join = 0) THEN k := 3",
+      "caught": {
+        "at": "(* untimed-stop *)"
+      }
+    },
+    {
+      "id": "run-ticket",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "IF due = c.burst.due THEN c.burst.ticket := R.NextTimerTicket(p.clock)",
+      "new": "IF due = c.burst.due THEN IF expired # Never THEN c.burst.ticket := R.NextTimerTicket(p.clock) END",
+      "caught": {
+        "at": "(* child-first *)"
+      }
+    },
+    {
+      "id": "run-visible",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "IF c.burst.page # NIL THEN due := Earlier(due,c.burst.due) END",
+      "new": "IF FALSE THEN due := Earlier(due,c.burst.due) END",
+      "caught": {
+        "at": "(* visible-run *)"
+      }
+    },
+    {
+      "id": "run-restore",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "IF due # Never THEN Refresh(p,NIL) END",
+      "new": "IF FALSE THEN Refresh(p,NIL) END",
+      "caught": {
+        "at": "(* restore-head *)"
+      }
+    },
+    {
+      "id": "exact",
+      "client": "paged",
+      "file": "src/Async/Structured.ob",
+      "old": "(other.ticket < m.ticket)",
+      "new": "(other.ticket > m.ticket)",
+      "caught": {
+        "at": "(* order *)"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  }
+}

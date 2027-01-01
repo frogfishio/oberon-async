@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT A := Async;
 
@@ -90,7 +92,38 @@ BEGIN
   ASSERT(A.Shutdown(other) = A.Ok); ASSERT(A.Drain(other,result) = A.Ok)
 END Scope;
 
+PROCEDURE Races;
+VAR rt, other: A.Runtime; t, f, owner, foreign, count: INTEGER;
+    step: A.Step; result: A.Result;
+BEGIN
+  ASSERT(A.Identity(rt) = 0); ASSERT(A.Open(rt, 3) = A.Ok);
+  owner := A.Identity(rt); ASSERT(owner > 0);
+  ASSERT(A.Open(other, 1) = A.Ok); ASSERT(A.Identity(other) # owner);
+  ASSERT(A.Start(other, foreign) = A.Ok);
+  ASSERT(A.Spawn(rt, 1, t) = A.Ok); ASSERT(A.Start(rt, f) = A.Ok);
+  ASSERT(A.Next(rt, 0, step) = A.Ok);
+  ASSERT(A.Await(rt, t, foreign, 2) = A.Invalid);
+  ASSERT(A.Await(rt, t, f, 2) = A.Ok);
+  ASSERT(A.Cancel(rt, t) = A.Ok);
+  ASSERT(A.Resolve(rt, f, A.Succeeded, 7) = A.Invalid);
+  ASSERT(A.Take(rt, f, result) = A.Ok); ASSERT(result.outcome = A.Cancelled);
+  ASSERT(A.Take(rt, t, result) = A.Ok); ASSERT(result.outcome = A.Cancelled);
+  ASSERT(A.Spawn(rt, 3, t) = A.Ok); ASSERT(A.Start(rt, f) = A.Ok);
+  ASSERT(A.Next(rt, 0, step) = A.Ok); ASSERT(A.Await(rt, t, f, 4) = A.Ok);
+  ASSERT(A.Resolve(rt, f, A.Succeeded, 42) = A.Ok);
+  ASSERT(A.Cancel(rt, t) = A.Ok);
+  ASSERT(A.Take(rt, f, result) = A.Ok);
+  ASSERT((result.outcome = A.Succeeded) & (result.value = 42));
+  ASSERT(A.Shutdown(rt) = A.Ok); ASSERT(A.Shutdown(rt) = A.Ok);
+  ASSERT(A.Drain(rt, result) = A.Ok); INC(count); ASSERT(result.id = t);
+  ASSERT(A.Drain(rt, result) = A.Closed); ASSERT(count = 1);
+  ASSERT(A.Open(rt, 1) = A.Ok); ASSERT(A.Identity(rt) = owner);
+  ASSERT(A.Status(rt, t) = A.Invalid); ASSERT(A.Status(rt, f) = A.Invalid);
+  ASSERT(A.Shutdown(rt) = A.Ok);
+  ASSERT(A.Shutdown(other) = A.Ok); ASSERT(A.Drain(other, result) = A.Ok)
+END Races;
+
 PROCEDURE main(): INTEGER;
-BEGIN Fair; Scope
+BEGIN Fair; Scope; Races
 RETURN 0 END main;
 END Main.

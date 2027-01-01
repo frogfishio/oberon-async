@@ -1,0 +1,1059 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Async.Structured;
+IMPORT R := Reactor;
+
+CONST
+  Ok* = 0; Empty* = 1; Pending* = 2; Busy* = 3; Full* = 4; Stale* = 5;
+  Invalid* = 6; Closed* = 7; Exhausted* = 8; NoSpace* = 9;
+  Succeeded* = 10; Failed* = 11; Cancelled* = 12; TimedOut* = 13; Unknown* = 14;
+  Never* = -1;
+  (* LIMITS.md#directory-direct and LIMITS.md#directory-branches *)
+  Direct = 128; Branches = 16;
+  (* LIMITS.md#integer-identity *)
+  Slots = R.MaxCapacity + 1; Last = 9223372036854775807;
+  Reserved = 1; Live = 2; Terminal = 3;
+  Ready = 1; Running = 2; Waiting = 3; Finished = 4;
+TYPE
+  (** Per-context admission ceilings. Count the root in scopes and depth. *)
+  Limits* = RECORD scopes*, depth*, bindings*, operations*, tasks*: INTEGER END;
+  (** A scope belongs to one open session. *)
+  Scope* = RECORD slot, key: INTEGER END;
+  (** One adapter's cancellation queue. *)
+  Binding* = RECORD slot, key: INTEGER END;
+  (** Exclusive authority to complete one operation. *)
+  Producer* = RECORD slot, key: INTEGER END;
+  (** A copyable observation capability. Negative internal slots denote joins. *)
+  Event* = RECORD slot, key: INTEGER END;
+  (** One cooperative continuation. *)
+  Task* = RECORD slot, key: INTEGER END;
+  (** The stop cause and the exact incarnation to detach. *)
+  Stop* = RECORD route*, cause*: INTEGER; producer*: Producer END;
+  (** Optional adapter-owned destination for a locally settled operation.
+      The adapter keeps it live through settlement and all renewals. *)
+  Endpoint* = RECORD END;
+  (** Borrowed pointer to an adapter-owned endpoint. *)
+  Target* = POINTER TO Endpoint;
+  (** Proof of local settlement. Only the producing adapter can match it. *)
+  Settlement* = RECORD route*,generation*: INTEGER; target*: Target; key: INTEGER END;
+  (** Terminal metadata. Concrete adapters own their payload and cleanup details. *)
+  Result* = RECORD outcome*, reason*: INTEGER END;
+  (** One dispatch. A waiter timeout does not cancel the observed producer. *)
+  Step* = RECORD task*: Task; label*, cause*: INTEGER; event*: Event END;
+  (** Observable work and outstanding ownership. *)
+  State* = RECORD immediate*, running*, joined*, closing*: BOOLEAN; nextDeadline*, armed*, operations*, retained*, stops*, tasks*, scopes*: INTEGER END;
+  Group = RECORD
+    key, parent, depth, due, children, refs, waiter, next: INTEGER;
+    sealed, cancelled, queued, joined: BOOLEAN
+  END;
+  Source = RECORD key, refs, head, tail: INTEGER END;
+  Cell = RECORD
+    chain,generation: INTEGER; target: Target;
+    key, source, group, route, due, timer, waiter, cause, prev, next: INTEGER;
+    queued,local: BOOLEAN; phase: BYTE; result: Result
+  END;
+  (** A page supplied by a custom paged-storage allocator. *)
+  Page* = POINTER TO Block;
+  Minimum = RECORD page: Page; due,ticket: INTEGER END;
+  (** Allocate or release a page for a paged context. *)
+  Storage* = PROCEDURE (VAR page: Page);
+  Block = RECORD
+    left,right,next,parent: Page; clock: R.Loop; first: Minimum;
+    more: ARRAY Branches OF Page;
+    cells: ARRAY R.MaxCapacity OF Cell;
+    heads: ARRAY R.MaxCapacity OF INTEGER
+  END;
+  Job = RECORD
+    key, group, due, phase, label, next, timer, until, cause: INTEGER;
+    event: Event; result: Result
+  END;
+  (** Single owner. Keep live contexts in place and pass by VAR. *)
+  Context* = RECORD
+    pages,storage: Page;
+    directory: ARRAY Direct OF Page;
+    burst: Minimum; previousTimer: Page;
+    paged: BOOLEAN; free: INTEGER; heads: ARRAY Slots OF INTEGER;
+    limits: Limits; clock: R.Loop;
+    groups: ARRAY Slots OF Group; sources: ARRAY Slots OF Source;
+    cells: ARRAY Slots OF Cell; jobs: ARRAY Slots OF Job;
+    now, armed, active, retained, bindings, tasks, scopes, stops, current: INTEGER;
+    driver, ready, tail, join, cursor, lane: INTEGER; open, closing: BOOLEAN
+  END;
+
+(* One process-wide issuer, never reset. No lookup follows a caller's pointer. *)
+VAR serial: INTEGER;
+
+PROCEDURE Earlier(a,b: INTEGER): INTEGER;
+VAR d: INTEGER;
+BEGIN d := a; IF (a = Never) OR ((b # Never) & (b < a)) THEN d := b END
+RETURN d END Earlier;
+
+PROCEDURE Due(t,now: INTEGER): BOOLEAN;
+RETURN (t # Never) & (t <= now) END Due;
+
+PROCEDURE GroupLive(VAR c: Context; g: Scope): BOOLEAN;
+RETURN c.open & (g.key > 0) & (c.groups[g.slot].key = g.key) END GroupLive;
+
+PROCEDURE Bound(VAR c: Context; b: Binding): BOOLEAN;
+RETURN c.open & (b.key > 0) & (c.sources[b.slot].key = b.key) END Bound;
+
+(* Page zero is inline. The first Direct external pages have their
+   own entries. Higher groups use low digits first, with zero denoting
+   the page itself and 1..Branches its immediate children. *)
+PROCEDURE Extend(VAR c: Context; number: INTEGER; page: Page);
+VAR slot,group: INTEGER; p: Page;
+BEGIN
+  slot := (number-1) MOD Direct; group := (number-1) DIV Direct;
+  IF group = 0 THEN c.directory[slot] := page
+  ELSE
+    p := c.directory[slot];
+    WHILE group > Branches DO
+      DEC(group); p := p.more[group MOD Branches]; group := group DIV Branches
+    END;
+    p.more[group-1] := page
+  END
+END Extend;
+
+PROCEDURE Overflow(p: Page; n: INTEGER): Page;
+BEGIN
+  WHILE n > 0 DO
+    DEC(n); p := p.more[n MOD Branches]; n := n DIV Branches
+  END
+RETURN p END Overflow;
+
+PROCEDURE PageAt(VAR c: Context; i: INTEGER): Page;
+VAR n: INTEGER; p: Page;
+BEGIN
+  n := (i-1) DIV R.MaxCapacity - 1;
+  p := c.directory[n MOD Direct];
+  IF n >= Direct THEN p := Overflow(p,n DIV Direct) END
+RETURN p END PageAt;
+
+PROCEDURE Read(VAR c: Context; i: INTEGER; VAR x: Cell);
+VAR p: Page; blank: Cell;
+BEGIN
+  IF (i < 1) OR (i > c.limits.operations) THEN x := blank
+  ELSIF i <= R.MaxCapacity THEN x := c.cells[i]
+  ELSE p := PageAt(c,i); x := p.cells[(i-1) MOD R.MaxCapacity] END
+END Read;
+
+PROCEDURE Write(VAR c: Context; i: INTEGER; x: Cell);
+VAR p: Page;
+BEGIN
+  IF i <= R.MaxCapacity THEN c.cells[i] := x
+  ELSE p := PageAt(c,i); p.cells[(i-1) MOD R.MaxCapacity] := x END
+END Write;
+
+PROCEDURE Bucket(VAR c: Context; route: INTEGER; set: BOOLEAN; head: INTEGER): INTEGER;
+VAR i: INTEGER; p: Page;
+BEGIN
+  i := (route MOD c.limits.operations)+1;
+  IF i <= R.MaxCapacity THEN
+    IF set THEN c.heads[i] := head ELSE head := c.heads[i] END
+  ELSE
+    p := PageAt(c,i); i := (i-1) MOD R.MaxCapacity;
+    IF set THEN p.heads[i] := head ELSE head := p.heads[i] END
+  END
+RETURN head END Bucket;
+
+(* A local copy belongs to one synchronous operation. Validate its key before
+   using it and pass the same copy through stop and queue changes. *)
+PROCEDURE LoadProducer(VAR c: Context; p: Producer; VAR cell: Cell): BOOLEAN;
+BEGIN
+  IF c.open THEN Read(c,p.slot,cell) END
+RETURN c.open & (p.key > 0) & (cell.key = p.key) END LoadProducer;
+
+PROCEDURE HasTask(VAR c: Context; t: Task): BOOLEAN;
+RETURN c.open & (t.key > 0) & (c.jobs[t.slot].key = t.key) END HasTask;
+
+PROCEDURE Stopping(VAR c: Context; i: INTEGER): BOOLEAN;
+BEGIN
+  WHILE (i > 0) & ~c.groups[i].cancelled DO i := c.groups[i].parent END
+RETURN i > 0 END Stopping;
+
+PROCEDURE Admit(VAR c: Context; g: Scope; d: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~GroupLive(c,g) THEN rc := Stale
+  ELSIF d < Never THEN rc := Invalid
+  ELSIF c.groups[g.slot].sealed OR Stopping(c,g.slot) THEN rc := Closed
+  ELSIF serial = Last THEN rc := Exhausted END
+RETURN rc END Admit;
+
+(** Start a fresh heap-free session. The task and operation ceilings share Reactor's timer budget. *)
+PROCEDURE Open*(VAR c: Context; l: Limits; VAR root: Scope): INTEGER;
+VAR rc: INTEGER; g: Group;
+BEGIN
+  IF c.open THEN rc := Busy
+  ELSIF (l.scopes < 1) OR (l.scopes > R.MaxCapacity) OR (l.depth < 1) OR
+        (l.depth > l.scopes) OR (l.bindings < 1) OR (l.bindings > R.MaxCapacity) OR
+        (l.operations < 1) OR (l.operations > R.MaxCapacity) OR (l.tasks < 0) OR
+        (l.tasks > R.MaxCapacity-l.operations) THEN rc := Invalid
+  ELSIF serial = Last THEN rc := Exhausted
+  ELSE
+    ASSERT(R.Open(c.clock,l.operations+l.tasks) = R.Ok);
+    INC(serial); g.key := serial; g.depth := 1; g.due := Never;
+    c.groups[1] := g; c.limits := l; c.open := TRUE; c.closing := FALSE;
+    c.scopes := 1; c.now := 0; c.lane := 0; root.slot := 1; root.key := serial
+  END
+RETURN rc END Open;
+
+PROCEDURE DropPages(VAR c: Context; release: Storage);
+VAR p: Page; i: INTEGER;
+BEGIN
+  c.burst.page := NIL; c.previousTimer := NIL;
+  FOR i := 0 TO Direct-1 DO c.directory[i] := NIL END;
+  WHILE c.pages # NIL DO
+    p := c.pages; c.pages := p.next; release(p)
+  END
+END DropPages;
+
+(** Preallocate external operation credit above the inline profile.
+    Each operation and task has enough credit for one timer. *)
+PROCEDURE OpenPaged*(VAR c: Context; l: Limits; VAR root: Scope; allocate,release: Storage): INTEGER;
+VAR rc,i,n: INTEGER; small: Limits; p,y,first: Page; x: Cell;
+BEGIN
+  small := l;
+  IF c.open THEN rc := Busy
+  (* LIMITS.md#operation-credit *)
+  ELSIF (l.operations < 1) OR (l.operations > Last-2*Slots-1) OR
+        (l.tasks < 0) OR (l.tasks >= R.MaxCapacity) OR (l.scopes < 1) OR
+        (l.scopes > R.MaxCapacity) OR (l.depth < 1) OR (l.depth > l.scopes) OR
+        (l.bindings < 1) OR (l.bindings > R.MaxCapacity) THEN rc := Invalid
+  ELSE
+    small.operations := R.MaxCapacity-l.tasks;
+    i := 1;
+    WHILE (rc = Ok) & (i <= (l.operations+l.tasks-1) DIV R.MaxCapacity) DO
+      p := NIL; allocate(p);
+      IF p = NIL THEN rc := NoSpace
+      ELSE
+        ASSERT(R.Open(p.clock,R.MaxCapacity) = R.Ok); p.first.due := Never;
+        IF first = NIL THEN first := p
+        ELSE
+          n := i; y := first;
+          (* LIMITS.md#maintenance-lanes *)
+          WHILE n > 3 DO
+            IF n MOD 2 = 0 THEN y := y.left ELSE y := y.right END;
+            n := n DIV 2
+          END;
+          p.parent := y;
+          IF n = 2 THEN y.left := p ELSE y.right := p END
+        END;
+        Extend(c,i,p);
+        p.next := c.pages; c.pages := p; INC(i)
+      END
+    END;
+    IF rc = Ok THEN rc := Open(c,small,root) END;
+    IF rc # Ok THEN DropPages(c,release)
+    ELSE
+      c.storage := c.pages; c.pages := first; c.limits := l; c.paged := TRUE;
+      c.free := 1;
+      FOR i := 1 TO l.operations DO
+        IF i < l.operations THEN x.next := i+1 ELSE x.next := 0 END;
+        Write(c,i,x)
+      END
+    END
+  END
+RETURN rc END OpenPaged;
+
+(** Attach an independently sealable child with an inherited deadline. *)
+PROCEDURE Fork*(VAR c: Context; parent: Scope; deadline: INTEGER; VAR child: Scope): INTEGER;
+VAR rc,i: INTEGER; g: Group;
+BEGIN
+  rc := Admit(c,parent,deadline);
+  IF rc = Ok THEN
+    g.depth := c.groups[parent.slot].depth+1;
+    IF (g.depth > c.limits.depth) OR (c.scopes = c.limits.scopes) THEN rc := Full
+    ELSE
+      i := 2; WHILE c.groups[i].key # 0 DO INC(i) END;
+      INC(serial); g.key := serial; g.parent := parent.slot;
+      g.due := Earlier(deadline,c.groups[parent.slot].due);
+      INC(c.groups[parent.slot].children); INC(c.groups[parent.slot].refs);
+      c.groups[i] := g; INC(c.scopes); child.slot := i; child.key := serial
+    END
+  END
+RETURN rc END Fork;
+
+PROCEDURE QueueJoin(VAR c: Context; i: INTEGER);
+BEGIN
+  IF c.groups[i].sealed & (c.groups[i].children = 0) & ~c.groups[i].queued THEN
+    c.groups[i].queued := TRUE; c.groups[i].next := c.join; c.join := i
+  END
+END QueueJoin;
+
+PROCEDURE Leave(VAR c: Context; i: INTEGER);
+BEGIN DEC(c.groups[i].children); QueueJoin(c,i) END Leave;
+
+(** Stop direct admission and queue finalization after the last child leaves. *)
+PROCEDURE Seal*(VAR c: Context; g: Scope): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~GroupLive(c,g) THEN rc := Stale
+  ELSE c.groups[g.slot].sealed := TRUE; QueueJoin(c,g.slot) END
+RETURN rc END Seal;
+
+(** Reject descendant effects immediately. Next budgets propagation and joining. *)
+PROCEDURE CancelScope*(VAR c: Context; g: Scope): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~GroupLive(c,g) THEN rc := Stale
+  ELSIF ~c.groups[g.slot].cancelled & ~c.groups[g.slot].joined THEN
+    c.groups[g.slot].cancelled := TRUE; c.groups[g.slot].sealed := TRUE;
+    QueueJoin(c,g.slot); c.cursor := 1
+  END
+RETURN rc END CancelScope;
+
+(** True after a sealed scope has discharged every live child. *)
+PROCEDURE Joined*(VAR c: Context; g: Scope): BOOLEAN;
+RETURN GroupLive(c,g) & c.groups[g.slot].joined END Joined;
+
+(** Observe completion without consuming child results. *)
+PROCEDURE JoinEvent*(VAR c: Context; g: Scope; VAR e: Event): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~GroupLive(c,g) THEN rc := Stale
+  ELSE e.slot := -g.slot; e.key := g.key END
+RETURN rc END JoinEvent;
+
+(** Retire a joined non-root scope after its results and observers leave. *)
+PROCEDURE ReleaseScope*(VAR c: Context; g: Scope): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~GroupLive(c,g) THEN rc := Stale
+  ELSIF g.slot = 1 THEN rc := Invalid
+  ELSIF ~c.groups[g.slot].joined OR (c.groups[g.slot].refs # 0) OR (c.groups[g.slot].waiter # 0) THEN rc := Busy
+  ELSE DEC(c.groups[c.groups[g.slot].parent].refs); c.groups[g.slot].key := 0; DEC(c.scopes) END
+RETURN rc END ReleaseScope;
+
+(** Create an adapter queue in this session. *)
+PROCEDURE Bind*(VAR c: Context; VAR b: Binding): INTEGER;
+VAR rc,i: INTEGER;
+BEGIN
+  IF ~c.open OR c.closing THEN rc := Closed
+  ELSIF c.bindings = c.limits.bindings THEN rc := Full
+  ELSIF serial = Last THEN rc := Exhausted
+  ELSE
+    i := 1; WHILE c.sources[i].key # 0 DO INC(i) END;
+    INC(serial); c.sources[i].key := serial; INC(c.bindings); b.slot := i; b.key := serial
+  END
+RETURN rc END Bind;
+
+(** Claim exclusive dispatch using a fresh binding. *)
+PROCEDURE Attach*(VAR c: Context; VAR b: Binding): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF (c.driver # 0) OR (c.current # 0) THEN rc := Busy
+  ELSE rc := Bind(c,b); IF rc = Ok THEN c.driver := b.key END END
+RETURN rc END Attach;
+
+(** Check the dispatch capability before using an external source. *)
+PROCEDURE Attached*(VAR c: Context; b: Binding): BOOLEAN;
+RETURN Bound(c,b) & (c.driver = b.key) END Attached;
+
+(** Refuse to detach a binding while any reserved or retained cell remains. *)
+PROCEDURE Unbind*(VAR c: Context; b: Binding): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~Bound(c,b) THEN rc := Stale
+  ELSIF c.sources[b.slot].refs # 0 THEN rc := Busy
+  ELSIF (c.driver = b.key) & (c.current # 0) THEN rc := Busy
+  ELSE
+    IF c.driver = b.key THEN c.driver := 0 END;
+    c.sources[b.slot].key := 0; DEC(c.bindings)
+  END
+RETURN rc END Unbind;
+
+(* The inline loop covers task slots followed by operation slots.
+   Remaining operation timers map to stable pages by slot, not route. *)
+PROCEDURE TimerPage(VAR c: Context; token: INTEGER): Page;
+VAR p: Page;
+BEGIN
+  IF (token > 0) & (token+c.limits.tasks > R.MaxCapacity) THEN
+    p := PageAt(c,token+c.limits.tasks)
+  END
+RETURN p END TimerPage;
+
+PROCEDURE Merge(VAR m: Minimum; other: Minimum);
+BEGIN
+  IF (other.due # Never) & ((m.due = Never) OR (other.due < m.due) OR
+     ((other.due = m.due) & (other.ticket < m.ticket))) THEN m := other END
+END Merge;
+
+(* The burst page competes separately. Its children remain in the tree. *)
+PROCEDURE Refresh(p,burst: Page);
+VAR m: Minimum;
+BEGIN
+  WHILE p # NIL DO
+    m.page := p;
+    IF p = burst THEN m.due := Never; m.ticket := 0
+    ELSE m.due := R.NextDeadline(p.clock); m.ticket := R.NextTimerTicket(p.clock) END;
+    IF p.left # NIL THEN Merge(m,p.left.first) END;
+    IF p.right # NIL THEN Merge(m,p.right.first) END;
+    IF (m.due = p.first.due) & (m.ticket = p.first.ticket) THEN p := NIL
+    ELSE p.first := m; p := p.parent END
+  END
+END Refresh;
+
+(* A run of equal deadlines changes the local winning ticket on every
+   pop. Remove that local head from the tree once, then refresh its
+   separate candidate until the deadline changes or the page empties.
+   Pump still chooses one ticket per timer turn. *)
+PROCEDURE Changed(VAR c: Context; p: Page; expired: INTEGER);
+VAR due: INTEGER;
+BEGIN
+  IF p = c.burst.page THEN
+    due := R.NextDeadline(p.clock);
+    IF due = c.burst.due THEN c.burst.ticket := R.NextTimerTicket(p.clock)
+    ELSE
+      c.burst.page := NIL;
+      IF due # Never THEN Refresh(p,NIL) END
+    END
+  ELSE
+    (* Reinsert the old candidate only after a challenger wins twice.
+       Alternating pages cannot force a switch on every promotion. *)
+    IF (expired # Never) & ((c.burst.page = NIL) OR (c.previousTimer = p)) &
+       (R.NextDeadline(p.clock) = expired) THEN
+      IF c.burst.page # NIL THEN Refresh(c.burst.page,NIL) END;
+      c.burst.page := p; c.burst.due := expired; c.burst.ticket := R.NextTimerTicket(p.clock)
+    END;
+    Refresh(p,c.burst.page)
+  END
+END Changed;
+
+PROCEDURE FirstTimer(VAR c: Context; VAR m: Minimum);
+BEGIN
+  m.page := NIL; m.due := R.NextDeadline(c.clock); m.ticket := R.NextTimerTicket(c.clock);
+  IF c.pages # NIL THEN Merge(m,c.pages.first) END;
+  IF c.burst.page # NIL THEN Merge(m,c.burst) END
+END FirstTimer;
+
+PROCEDURE NextDue(VAR c: Context): INTEGER;
+VAR due: INTEGER;
+BEGIN
+  due := R.NextDeadline(c.clock);
+  IF c.pages # NIL THEN due := Earlier(due,c.pages.first.due) END;
+  IF c.burst.page # NIL THEN due := Earlier(due,c.burst.due) END
+RETURN due END NextDue;
+
+PROCEDURE Arm(VAR c: Context; token,d: INTEGER; VAR ticket: INTEGER): INTEGER;
+VAR rc,k: INTEGER; p: Page;
+BEGIN
+  IF d # Never THEN
+    p := TimerPage(c,token);
+    IF p = NIL THEN k := R.Schedule(c.clock,token,d,ticket)
+    ELSE k := R.Schedule(p.clock,token,d,ticket);
+      IF k = R.Ok THEN Changed(c,p,Never) END
+    END;
+    IF k = R.Ok THEN INC(c.armed)
+    ELSIF k = R.Full THEN rc := Full ELSE rc := Exhausted END
+  END
+RETURN rc END Arm;
+
+PROCEDURE Disarm(VAR c: Context; token: INTEGER; VAR ticket: INTEGER);
+VAR p: Page;
+BEGIN
+  IF ticket # 0 THEN
+    p := TimerPage(c,token);
+    IF p = NIL THEN ASSERT(R.Cancel(c.clock,ticket) = R.Ok)
+    ELSE ASSERT(R.Cancel(p.clock,ticket) = R.Ok); Changed(c,p,Never) END;
+    DEC(c.armed); ticket := 0
+  END
+END Disarm;
+
+(** Reserve membership, notification, timer and stop link before exposing the operation. *)
+PROCEDURE Reserve*(VAR c: Context; b: Binding; g: Scope; route,deadline: INTEGER;
+                   VAR p: Producer; VAR e: Event): INTEGER;
+VAR rc,i,free,head: INTEGER; x,y: Cell;
+BEGIN
+  rc := Admit(c,g,deadline);
+  IF ~Bound(c,b) THEN rc := Stale END;
+  IF rc = Ok THEN
+    IF c.paged THEN
+      head := Bucket(c,route,FALSE,0); i := head; free := c.free;
+      WHILE (i # 0) & (rc = Ok) DO
+        Read(c,i,y);
+        IF (y.source = b.slot) & (y.route = route) THEN rc := Busy END;
+        i := y.chain
+      END
+    ELSE
+    FOR i := 1 TO c.limits.operations DO
+      IF c.cells[i].key = 0 THEN free := i
+      ELSIF (c.cells[i].source = b.slot) & (c.cells[i].route = route) THEN rc := Busy END
+    END
+    END;
+    IF (rc = Ok) & (free = 0) THEN rc := Full END
+  END;
+  IF rc = Ok THEN
+    x.due := Earlier(deadline,c.groups[g.slot].due); rc := Arm(c,free,x.due,x.timer)
+  END;
+  IF rc = Ok THEN
+    INC(serial); x.key := serial; x.group := g.slot; x.source := b.slot;
+    x.phase := Reserved; x.route := route;
+    IF c.paged THEN
+      Read(c,free,y); c.free := y.next; x.chain := head; i := Bucket(c,route,TRUE,free)
+    END;
+    Write(c,free,x);
+    INC(c.sources[b.slot].refs); INC(c.groups[g.slot].children); INC(c.groups[g.slot].refs);
+    INC(c.active); p.key := serial; p.slot := free; e.key := serial; e.slot := free
+  END
+RETURN rc END Reserve;
+
+PROCEDURE FreeCell(VAR c: Context; i: INTEGER; VAR x: Cell);
+VAR y: Cell; j: INTEGER;
+BEGIN
+  DEC(c.sources[x.source].refs); DEC(c.groups[x.group].refs);
+  IF c.paged THEN
+    j := Bucket(c,x.route,FALSE,0);
+    IF j = i THEN j := Bucket(c,x.route,TRUE,x.chain)
+    ELSE
+      Read(c,j,y);
+      WHILE y.chain # i DO j := y.chain; Read(c,j,y) END;
+      y.chain := x.chain; Write(c,j,y)
+    END;
+    x.next := c.free; c.free := i
+  END;
+  x.target := NIL; x.generation := 0; x.key := 0; Write(c,i,x)
+END FreeCell;
+
+(** Return all provisional credit. Only valid before commitment. *)
+PROCEDURE Rollback*(VAR c: Context; p: Producer): INTEGER;
+VAR rc: INTEGER; cell: Cell;
+BEGIN
+  IF ~LoadProducer(c,p,cell) THEN rc := Stale
+  ELSIF cell.phase # Reserved THEN rc := Busy
+  ELSE
+    Disarm(c,p.slot,cell.timer); Leave(c,cell.group);
+    DEC(c.active); FreeCell(c,p.slot,cell)
+  END
+RETURN rc END Rollback;
+
+PROCEDURE Unlink(VAR c: Context; i: INTEGER; VAR x: Cell);
+VAR b: INTEGER; y: Cell;
+BEGIN
+  b := x.source;
+  IF x.prev = 0 THEN c.sources[b].head := x.next
+  ELSE Read(c,x.prev,y); y.next := x.next; Write(c,x.prev,y) END;
+  IF x.next = 0 THEN c.sources[b].tail := x.prev
+  ELSE Read(c,x.next,y); y.prev := x.prev; Write(c,x.next,y) END;
+  x.queued := FALSE; Write(c,i,x); DEC(c.stops)
+END Unlink;
+
+(* Link the caller's cell snapshot. The caller publishes it once, after
+   both the timer and the stop decision have been recorded. *)
+PROCEDURE LinkStop(VAR c: Context; i,cause: INTEGER; VAR x: Cell);
+VAR b,last: INTEGER; p: Page;
+BEGIN
+  x.cause := cause; b := x.source; last := c.sources[b].tail;
+  x.prev := last; x.queued := TRUE;
+  IF last = 0 THEN c.sources[b].head := i
+  ELSIF last <= R.MaxCapacity THEN c.cells[last].next := i
+  ELSE p := PageAt(c,last); p.cells[(last-1) MOD R.MaxCapacity].next := i END;
+  c.sources[b].tail := i; INC(c.stops)
+END LinkStop;
+
+PROCEDURE StopOne(VAR c: Context; i,cause: INTEGER; VAR x: Cell);
+BEGIN
+  IF (x.phase = Live) & (x.cause = 0) THEN
+    Disarm(c,i,x.timer); LinkStop(c,i,cause,x); Write(c,i,x)
+  END
+END StopOne;
+
+PROCEDURE Guard(VAR c: Context; i: INTEGER; VAR x: Cell): INTEGER;
+BEGIN
+  IF Stopping(c,x.group) THEN StopOne(c,i,Cancelled,x)
+  ELSIF Due(x.due,c.now) THEN StopOne(c,i,TimedOut,x) END
+RETURN x.cause END Guard;
+
+PROCEDURE PublishOperation(VAR c: Context; p: Producer; local: BOOLEAN; target: Target; generation: INTEGER): INTEGER;
+VAR rc,ignored: INTEGER; cell: Cell;
+BEGIN
+  IF ~LoadProducer(c,p,cell) THEN rc := Stale
+  ELSIF cell.phase # Reserved THEN rc := Busy
+  ELSE cell.target := target; cell.generation := generation;
+    cell.local := local; cell.phase := Live; Write(c,p.slot,cell); ignored := Guard(c,p.slot,cell) END
+RETURN rc END PublishOperation;
+
+(** Publish a reservation requiring adapter cleanup before settlement. *)
+PROCEDURE Commit*(VAR c: Context; p: Producer): INTEGER;
+RETURN PublishOperation(c,p,FALSE,NIL,0) END Commit;
+
+(** Opt into FIFO stop settlement only when no external cleanup is owed. *)
+PROCEDURE CommitLocal*(VAR c: Context; p: Producer): INTEGER;
+RETURN PublishOperation(c,p,TRUE,NIL,0) END CommitLocal;
+
+(** Keep the adapter destination across renewal. Async never dereferences it. *)
+PROCEDURE CommitTo*(VAR c: Context; p: Producer; target: Target; generation: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF (target = NIL) OR (generation <= 0) THEN rc := Invalid
+  ELSE rc := PublishOperation(c,p,TRUE,target,generation) END
+RETURN rc END CommitTo;
+
+(** Ask the owning adapter to stop once, retaining its cleanup obligation. *)
+PROCEDURE RequestStop*(VAR c: Context; p: Producer): INTEGER;
+VAR rc: INTEGER; cell: Cell;
+BEGIN
+  IF ~LoadProducer(c,p,cell) THEN rc := Stale
+  ELSIF cell.phase # Live THEN rc := Busy
+  ELSE StopOne(c,p.slot,Cancelled,cell) END
+RETURN rc END RequestStop;
+
+(** Deliver one adapter-specific cancellation. Receipt does not release membership. *)
+PROCEDURE NextStop*(VAR c: Context; b: Binding; VAR s: Stop): INTEGER;
+VAR rc,i: INTEGER; cell: Cell;
+BEGIN
+  IF ~Bound(c,b) THEN rc := Stale
+  ELSE
+    i := c.sources[b.slot].head;
+    IF i = 0 THEN rc := Empty
+    ELSE
+      Read(c,i,cell); s.route := cell.route; s.cause := cell.cause;
+      s.producer.slot := i; s.producer.key := cell.key; Unlink(c,i,cell)
+    END
+  END
+RETURN rc END NextStop;
+
+PROCEDURE CheckLive(VAR c: Context; p: Producer; now: INTEGER; VAR cell: Cell): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~LoadProducer(c,p,cell) THEN rc := Stale
+  ELSIF cell.phase # Live THEN rc := Busy
+  ELSIF now < c.now THEN rc := Invalid
+  ELSE c.now := now; rc := Guard(c,p.slot,cell) END
+RETURN rc END CheckLive;
+
+(** Check immediately before an effect, including selected but undelivered readiness. *)
+PROCEDURE Check*(VAR c: Context; p: Producer; now: INTEGER): INTEGER;
+VAR cell: Cell;
+RETURN CheckLive(c,p,now,cell) END Check;
+
+(** Change a live operation's absolute deadline. Never removes only its
+    own deadline. Cancellation and an already due deadline take priority. *)
+PROCEDURE Reschedule*(VAR c: Context; producer: Producer; deadline,now: INTEGER): INTEGER;
+VAR rc,d: INTEGER; x: Cell; p: Page;
+BEGIN
+  IF deadline < Never THEN rc := Invalid ELSE rc := CheckLive(c,producer,now,x) END;
+  IF rc = Ok THEN
+    d := Earlier(deadline,c.groups[x.group].due);
+    IF d # x.due THEN
+      IF d = Never THEN Disarm(c,producer.slot,x.timer)
+      ELSIF x.timer = 0 THEN rc := Arm(c,producer.slot,d,x.timer)
+      ELSE
+        p := TimerPage(c,producer.slot);
+        IF p = NIL THEN ASSERT(R.Reschedule(c.clock,x.timer,d) = R.Ok)
+        ELSE ASSERT(R.Reschedule(p.clock,x.timer,d) = R.Ok); Changed(c,p,Never) END
+      END;
+      IF rc = Ok THEN x.due := d; Write(c,producer.slot,x) END
+    END
+  END
+RETURN rc END Reschedule;
+PROCEDURE Enqueue(VAR c: Context; i,cause: INTEGER);
+BEGIN
+  c.jobs[i].phase := Ready; c.jobs[i].cause := cause; c.jobs[i].next := 0;
+  IF c.tail = 0 THEN c.ready := i ELSE c.jobs[c.tail].next := i END;
+  c.tail := i
+END Enqueue;
+
+PROCEDURE Detach(VAR c: Context; i: INTEGER);
+VAR j: INTEGER; cell: Cell;
+BEGIN
+  j := c.jobs[i].event.slot;
+  IF j < 0 THEN c.groups[-j].waiter := 0 ELSIF j > 0 THEN Read(c,j,cell); cell.waiter := 0; Write(c,j,cell) END;
+  c.jobs[i].event.slot := 0; c.jobs[i].event.key := 0
+END Detach;
+
+PROCEDURE Wake(VAR c: Context; i: INTEGER);
+VAR cause: INTEGER;
+BEGIN
+  IF (i # 0) & (c.jobs[i].phase = Waiting) THEN
+    Disarm(c,-i,c.jobs[i].timer);
+    IF Stopping(c,c.jobs[i].group) THEN cause := Cancelled
+    ELSIF Due(c.jobs[i].until,c.now) THEN cause := TimedOut END;
+    IF cause # Ok THEN Detach(c,i) END;
+    Enqueue(c,i,cause)
+  END
+END Wake;
+
+PROCEDURE Complete(VAR c: Context; i: INTEGER; VAR cell: Cell; outcome,reason: INTEGER; page: Page);
+BEGIN
+  cell.result.outcome := outcome; cell.result.reason := reason;
+  cell.phase := Terminal;
+  IF page = NIL THEN Write(c,i,cell) ELSE page.cells[(i-1) MOD R.MaxCapacity] := cell END;
+  DEC(c.active); INC(c.retained);
+  Wake(c,cell.waiter); Leave(c,cell.group)
+END Complete;
+
+(** Drain a bounded FIFO prefix of already stopped local operations.
+    External cleanup is a barrier. No clock advance, propagation or dispatch. *)
+PROCEDURE SettleStops*(VAR c: Context; b: Binding; limit: INTEGER;
+                       VAR items: ARRAY OF Settlement; VAR count: INTEGER): INTEGER;
+VAR rc,i,n: INTEGER; cell: Cell; blocked: BOOLEAN; page: Page;
+BEGIN
+  IF ~Bound(c,b) THEN rc := Stale
+  ELSIF (limit < 0) OR (limit > LEN(items)) THEN rc := Invalid
+  ELSE
+    i := c.sources[b.slot].head;
+    WHILE (n < limit) & (i # 0) & ~blocked DO
+      IF i <= R.MaxCapacity THEN page := NIL; cell := c.cells[i]
+      ELSE page := PageAt(c,i); cell := page.cells[(i-1) MOD R.MaxCapacity] END;
+      IF ~cell.local THEN blocked := TRUE
+      ELSE
+        ASSERT(cell.queued & (cell.source = b.slot) & (cell.phase = Live) &
+               (cell.timer = 0) & (cell.cause # Ok));
+        items[n].target := cell.target; items[n].generation := cell.generation;
+        items[n].route := cell.route; items[n].key := cell.key;
+        cell.queued := FALSE;
+        Complete(c,i,cell,cell.cause,0,page);
+        i := cell.next; INC(n)
+      END
+    END;
+    IF n > 0 THEN
+      (* No user callback runs during Complete. Repair the boundary once. *)
+      c.stops := c.stops-n; c.sources[b.slot].head := i;
+      IF i = 0 THEN c.sources[b.slot].tail := 0
+      ELSIF i <= R.MaxCapacity THEN c.cells[i].prev := 0
+      ELSE page := PageAt(c,i); page.cells[(i-1) MOD R.MaxCapacity].prev := 0 END
+    END;
+    count := n
+  END
+RETURN rc END SettleStops;
+
+(** Match the exact producer incarnation, independent of route reuse. *)
+PROCEDURE Matches*(item: Settlement; p: Producer): BOOLEAN;
+RETURN (item.key # 0) & (item.key = p.key) END Matches;
+
+(** Confirm cleanup, preserve the winning cause and release child membership exactly once. *)
+PROCEDURE Settle*(VAR c: Context; p: Producer; outcome,reason: INTEGER): INTEGER;
+VAR rc,i,cause: INTEGER; cell: Cell;
+BEGIN
+  i := p.slot;
+  IF ~LoadProducer(c,p,cell) THEN rc := Stale
+  ELSIF cell.phase # Live THEN rc := Busy
+  ELSIF (outcome < Succeeded) OR (outcome > Unknown) THEN rc := Invalid
+  ELSE
+    cause := Guard(c,i,cell);
+    IF cause # Ok THEN outcome := cause END;
+    Disarm(c,i,cell.timer);
+    IF cell.queued THEN Unlink(c,i,cell) END;
+    Complete(c,i,cell,outcome,reason,NIL)
+  END
+RETURN rc END Settle;
+
+(** Check terminal metadata without taking the typed payload. *)
+PROCEDURE Observe*(VAR c: Context; e: Event; VAR result: Result): INTEGER;
+VAR rc: INTEGER; cell: Cell;
+BEGIN
+  IF c.open THEN Read(c,e.slot,cell) END;
+  IF ~c.open OR (e.slot <= 0) OR (e.key = 0) OR (cell.key # e.key) THEN rc := Stale
+  ELSIF cell.phase # Terminal THEN rc := Pending
+  ELSE result := cell.result END
+RETURN rc END Observe;
+
+(** Consume one matching terminal receipt. Preserve the result on refusal.
+    The event identifies the observation and the producer authorizes release. *)
+PROCEDURE TakeResult*(VAR c: Context; p: Producer; e: Event; VAR result: Result): INTEGER;
+VAR rc: INTEGER; cell: Cell;
+BEGIN
+  IF (e.slot # p.slot) OR (e.key # p.key) THEN rc := Stale
+  ELSIF ~LoadProducer(c,p,cell) THEN rc := Stale
+  ELSIF cell.phase # Terminal THEN rc := Pending
+  ELSIF cell.waiter # 0 THEN rc := Busy
+  ELSE
+    result := cell.result;
+    FreeCell(c,p.slot,cell); DEC(c.retained)
+  END
+RETURN rc END TakeResult;
+
+(** Consume a settled local timeout and start a fresh operation on the
+    same binding, route and scope. Refusal leaves the receipt available. *)
+PROCEDURE RenewTimeout*(VAR c: Context; g: Scope; deadline: INTEGER;
+                        VAR p: Producer; VAR e: Event; VAR result: Result): INTEGER;
+VAR rc,i,offset: INTEGER; old,fresh: Cell; page: Page;
+BEGIN
+  (* Keep the checked location only for this synchronous renewal. No
+     callback or page release intervenes between admission and publication. *)
+  i := p.slot;
+  IF c.open & (i > 0) & (i <= c.limits.operations) & (i = e.slot) &
+     (p.key > 0) & (p.key = e.key) THEN
+    IF i <= R.MaxCapacity THEN old := c.cells[i]
+    ELSE
+      page := PageAt(c,i); offset := (i-1) MOD R.MaxCapacity;
+      old := page.cells[offset]
+    END
+  END;
+  IF (old.key = 0) OR (old.key # p.key) THEN rc := Stale
+  ELSIF (old.group # g.slot) OR ~GroupLive(c,g) THEN rc := Stale
+  ELSIF old.phase # Terminal THEN rc := Pending
+  ELSIF old.waiter # 0 THEN rc := Busy
+  ELSIF ~old.local OR (old.cause # TimedOut) THEN rc := Invalid
+  ELSE
+    rc := Admit(c,g,deadline);
+    IF rc = Ok THEN
+      fresh.due := Earlier(deadline,c.groups[g.slot].due);
+      IF Due(fresh.due,c.now) THEN rc := TimedOut
+      ELSIF fresh.due # Never THEN rc := Arm(c,i,fresh.due,fresh.timer) END
+    END;
+    IF rc = Ok THEN
+      (* No failure after timer admission. Keep the route chain and both
+         references. Settlement already released the old child credit. *)
+      INC(serial); fresh.key := serial; fresh.phase := Live; fresh.local := TRUE;
+      fresh.group := old.group; fresh.source := old.source;
+      fresh.target := old.target; fresh.generation := old.generation;
+      fresh.route := old.route; fresh.chain := old.chain;
+      IF page = NIL THEN c.cells[i] := fresh ELSE page.cells[offset] := fresh END;
+      INC(c.groups[g.slot].children); INC(c.active); DEC(c.retained);
+      p.key := serial; e.key := serial; result := old.result
+    END
+  END
+RETURN rc END RenewTimeout;
+
+(** Release the cell at typed collection or discard. A queued observer holds a claim. *)
+PROCEDURE Retire*(VAR c: Context; p: Producer): INTEGER;
+VAR rc: INTEGER; cell: Cell;
+BEGIN
+  IF ~LoadProducer(c,p,cell) THEN rc := Stale
+  ELSIF (cell.phase # Terminal) OR (cell.waiter # 0) THEN rc := Busy
+  ELSE FreeCell(c,p.slot,cell); DEC(c.retained) END
+RETURN rc END Retire;
+
+(** Reserve a task and enqueue its first step. *)
+PROCEDURE Spawn*(VAR c: Context; g: Scope; label,deadline: INTEGER; VAR t: Task): INTEGER;
+VAR i,rc: INTEGER; x: Job;
+BEGIN
+  rc := Admit(c,g,deadline);
+  IF rc = Ok THEN
+    IF c.tasks = c.limits.tasks THEN rc := Full
+    ELSE
+      i := 1; WHILE c.jobs[i].key # 0 DO INC(i) END;
+      INC(serial); x.key := serial; x.group := g.slot; x.label := label;
+      x.due := Earlier(deadline,c.groups[g.slot].due); c.jobs[i] := x;
+      t.slot := i; t.key := serial; INC(c.tasks);
+      INC(c.groups[g.slot].refs); INC(c.groups[g.slot].children); Enqueue(c,i,Ok)
+    END
+  END
+RETURN rc END Spawn;
+
+PROCEDURE Ancestor(VAR c: Context; g,parent: INTEGER): BOOLEAN;
+BEGIN WHILE (g # 0) & (g # parent) DO g := c.groups[g].parent END
+RETURN g # 0 END Ancestor;
+
+(** Atomically test or park. A refused await leaves the step running. *)
+PROCEDURE Await*(VAR c: Context; t: Task; e: Event; deadline,label: INTEGER): INTEGER;
+VAR rc,i,j,d,ticket: INTEGER; done: BOOLEAN; cell: Cell;
+BEGIN
+  i := t.slot; j := e.slot; IF c.open THEN Read(c,j,cell) END;
+  IF ~HasTask(c,t) OR (e.key = 0) THEN rc := Stale
+  ELSIF c.current # i THEN rc := Busy
+  ELSIF deadline < Never THEN rc := Invalid
+  ELSIF Stopping(c,c.jobs[i].group) THEN rc := Cancelled
+  ELSIF j < 0 THEN
+    IF c.groups[-j].key # e.key THEN rc := Stale
+    ELSIF Ancestor(c,c.jobs[i].group,-j) THEN rc := Invalid
+    ELSIF c.groups[-j].waiter # 0 THEN rc := Busy
+    ELSE done := c.groups[-j].joined END
+  ELSIF (cell.key # e.key) OR (cell.phase = Reserved) THEN rc := Stale
+  ELSIF cell.waiter # 0 THEN rc := Busy
+  ELSE done := cell.phase = Terminal END;
+  IF rc = Ok THEN
+    d := Earlier(deadline,c.jobs[i].due);
+    IF ~done & ~Due(d,c.now) THEN rc := Arm(c,-i,d,ticket) END;
+    IF rc = Ok THEN
+      IF j < 0 THEN c.groups[-j].waiter := i ELSE cell.waiter := i; Write(c,j,cell) END;
+      c.jobs[i].timer := ticket; c.jobs[i].until := d; c.jobs[i].event := e;
+      c.jobs[i].label := label; c.jobs[i].phase := Waiting; c.current := 0;
+      IF done OR Due(d,c.now) THEN Wake(c,i) END
+    END
+  END
+RETURN rc END Await;
+
+(** Complete the running owner step. *)
+PROCEDURE Finish*(VAR c: Context; t: Task; outcome,reason: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~HasTask(c,t) THEN rc := Stale
+  ELSIF c.current # t.slot THEN rc := Busy
+  ELSIF (outcome < Succeeded) OR (outcome > Unknown) THEN rc := Invalid
+  ELSE
+    c.jobs[t.slot].phase := Finished; c.current := 0;
+    c.jobs[t.slot].result.outcome := outcome; c.jobs[t.slot].result.reason := reason;
+    Leave(c,c.jobs[t.slot].group)
+  END
+RETURN rc END Finish;
+
+(** Collect a finished task once. *)
+PROCEDURE TakeTask*(VAR c: Context; t: Task; VAR result: Result): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~HasTask(c,t) THEN rc := Stale
+  ELSIF c.jobs[t.slot].phase # Finished THEN rc := Pending
+  ELSE
+    result := c.jobs[t.slot].result; DEC(c.groups[c.jobs[t.slot].group].refs);
+    c.jobs[t.slot].key := 0; DEC(c.tasks)
+  END
+RETURN rc END TakeTask;
+
+PROCEDURE JoinOne(VAR c: Context);
+VAR i: INTEGER;
+BEGIN
+  i := c.join; c.join := c.groups[i].next; c.groups[i].joined := TRUE;
+  Wake(c,c.groups[i].waiter);
+  IF i # 1 THEN Leave(c,c.groups[i].parent) END
+END JoinOne;
+
+(* One row per propagation unit, including vacant rows. Coalesce requests. *)
+PROCEDURE Visit(VAR c: Context);
+VAR i: INTEGER; cell: Cell;
+BEGIN
+  i := c.cursor; INC(c.cursor);
+  IF i <= c.limits.scopes THEN
+    IF (c.groups[i].key # 0) & Stopping(c,i) THEN
+      c.groups[i].sealed := TRUE; QueueJoin(c,i)
+    END
+  ELSIF i <= c.limits.scopes+c.limits.operations THEN
+    DEC(i,c.limits.scopes);
+    Read(c,i,cell); IF (cell.key # 0) & Stopping(c,cell.group) THEN StopOne(c,i,Cancelled,cell) END
+  ELSE
+    DEC(i,c.limits.scopes+c.limits.operations);
+    IF (c.jobs[i].phase = Waiting) & Stopping(c,c.jobs[i].group) THEN Wake(c,i) END
+  END;
+  IF c.cursor > c.limits.scopes+c.limits.operations+c.limits.tasks THEN c.cursor := 0 END
+END Visit;
+
+PROCEDURE Promote(VAR c: Context; m: Minimum);
+VAR token,offset: INTEGER; cell: Cell; p,page: Page;
+BEGIN
+  p := m.page;
+  IF p = NIL THEN ASSERT(R.Next(c.clock,c.now,token) = R.Ok)
+  ELSE ASSERT(R.Next(p.clock,c.now,token) = R.Ok); Changed(c,p,m.due) END;
+  c.previousTimer := p; DEC(c.armed);
+  IF token > 0 THEN
+    (* Timer pages include the task prefix. Reuse the winning page only
+       when that prefix has not shifted this operation into another page. *)
+    IF token <= R.MaxCapacity THEN cell := c.cells[token]
+    ELSE
+      offset := (token-1) MOD R.MaxCapacity;
+      IF offset+c.limits.tasks < R.MaxCapacity THEN page := p
+      ELSE page := PageAt(c,token) END;
+      cell := page.cells[offset]
+    END;
+    cell.timer := 0;
+    IF (cell.phase = Live) & (cell.cause = Ok) THEN
+      IF Stopping(c,cell.group) THEN LinkStop(c,token,Cancelled,cell)
+      ELSE LinkStop(c,token,TimedOut,cell) END
+    END;
+    IF page = NIL THEN c.cells[token] := cell ELSE page.cells[offset] := cell END
+  ELSE
+    c.jobs[-token].timer := 0; Wake(c,-token)
+  END
+END Promote;
+
+(** Observe work without dispatching. The caller services stops with NextStop. *)
+PROCEDURE Inspect*(VAR c: Context; now: INTEGER; VAR state: State): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~c.open THEN rc := Closed
+  ELSIF now < c.now THEN rc := Invalid
+  ELSE
+    state.running := c.current # 0; state.joined := c.groups[1].joined; state.closing := c.closing;
+    state.armed := c.armed;
+    IF c.armed = 0 THEN state.nextDeadline := Never ELSE state.nextDeadline := NextDue(c) END;
+    state.immediate := (c.ready # 0) OR (c.join # 0) OR (c.cursor # 0) OR
+                       (c.stops > 0) OR Due(state.nextDeadline,now);
+    state.operations := c.active; state.retained := c.retained; state.stops := c.stops;
+    state.scopes := c.scopes; state.tasks := c.tasks
+  END
+RETURN rc END Inspect;
+
+(** Service at most budget timer, join or propagation units, then at most one task. *)
+PROCEDURE Pump(VAR c: Context; now,budget: INTEGER; dispatch: BOOLEAN; VAR step: Step): INTEGER;
+VAR rc,n,k,lane,i: INTEGER; m: Minimum;
+BEGIN
+  IF ~c.open THEN rc := Closed
+  ELSIF (budget < 1) OR (now < c.now) THEN rc := Invalid
+  ELSIF c.current # 0 THEN rc := Busy
+  ELSE
+    c.now := now; k := 0;
+    (* A complete pass over three empty lanes leaves the cursor unchanged.
+       Runnable tasks and queued stops still go through normal dispatch. *)
+    IF (c.armed = 0) & (c.cursor = 0) & (c.join = 0) THEN k := 3 END;
+    (* LIMITS.md#maintenance-lanes *)
+    WHILE (n < budget) & (k < 3) DO
+      lane := c.lane; c.lane := (lane+1) MOD 3; INC(k);
+      IF (lane = 0) & (c.cursor # 0) THEN Visit(c); k := 0
+      ELSIF (lane = 1) & (c.join # 0) THEN JoinOne(c); k := 0
+      ELSIF lane = 2 THEN
+        FirstTimer(c,m);
+        IF Due(m.due,now) THEN Promote(c,m); k := 0 END
+      END;
+      IF k = 0 THEN INC(n) END
+    END;
+    i := c.ready;
+    IF (i # 0) & dispatch THEN
+      c.ready := c.jobs[i].next; IF c.ready = 0 THEN c.tail := 0 END;
+      c.current := i; c.jobs[i].phase := Running;
+      step.task.key := c.jobs[i].key; step.task.slot := i; step.label := c.jobs[i].label;
+      step.event := c.jobs[i].event; step.cause := c.jobs[i].cause;
+      IF Stopping(c,c.jobs[i].group) THEN step.cause := Cancelled
+      ELSIF Due(c.jobs[i].due,now) THEN step.cause := TimedOut END;
+      Detach(c,i)
+    ELSIF (i # 0) OR (n # 0) OR (c.stops # 0) THEN rc := Pending
+    ELSE rc := Empty END
+  END
+RETURN rc END Pump;
+
+(** Advance a standalone context. Attached contexts require Drive. *)
+PROCEDURE Next*(VAR c: Context; now,budget: INTEGER; VAR step: Step): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF c.driver # 0 THEN rc := Busy ELSE rc := Pump(c,now,budget,TRUE,step) END
+RETURN rc END Next;
+
+(** Service maintenance and optionally dispatch one task under the owner binding. *)
+PROCEDURE Drive*(VAR c: Context; b: Binding; now,budget: INTEGER; dispatch: BOOLEAN; VAR step: Step): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~Attached(c,b) THEN rc := Stale ELSE rc := Pump(c,now,budget,dispatch,step) END
+RETURN rc END Drive;
+
+(** Seal the tree and request bounded cancellation. Continue driving cleanup. *)
+PROCEDURE Shutdown*(VAR c: Context): INTEGER;
+VAR rc: INTEGER; g: Scope;
+BEGIN
+  IF ~c.open THEN rc := Closed
+  ELSE
+    c.closing := TRUE; g.slot := 1; g.key := c.groups[1].key; rc := CancelScope(c,g)
+  END
+RETURN rc END Shutdown;
+
+(** Close only a fully joined root with no remaining bindings or retained results. *)
+PROCEDURE FinishClose(VAR c: Context): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~c.open THEN rc := Closed
+  ELSIF ~c.groups[1].joined OR (c.scopes # 1) OR (c.bindings # 0) OR
+        (c.tasks # 0) OR (c.cursor # 0) OR (c.stops # 0) OR (c.join # 0) THEN rc := Busy
+  ELSE
+    ASSERT((c.active = 0) & (c.retained = 0) & (c.armed = 0) & (R.Pending(c.clock) = 0));
+    ASSERT(R.Shutdown(c.clock) = R.Ok); c.open := FALSE
+  END
+RETURN rc END FinishClose;
+
+(** Close an inline context. *)
+PROCEDURE Close*(VAR c: Context): INTEGER;
+VAR rc: INTEGER;
+BEGIN IF c.paged THEN rc := Busy ELSE rc := FinishClose(c) END
+RETURN rc END Close;
+
+(** Close a drained paged session and release all its storage. *)
+PROCEDURE ClosePaged*(VAR c: Context; release: Storage): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~c.paged THEN rc := Closed
+  ELSE
+    rc := FinishClose(c);
+    IF rc = Ok THEN
+      c.pages := c.storage; c.storage := NIL; DropPages(c,release); c.paged := FALSE
+    END
+  END
+RETURN rc END ClosePaged;
+END Async.Structured.

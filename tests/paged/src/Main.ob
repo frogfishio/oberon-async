@@ -1,0 +1,341 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT A := Async.Structured, P := Async.Paged;
+VAR c: A.Context; l: A.Limits; root: A.Scope; b: A.Binding;
+    p: ARRAY 10000 OF A.Producer; e,old: A.Event; i,rc: INTEGER; s: A.Step; stop: A.Stop; r: A.Result;
+    issued,released: INTEGER;
+PROCEDURE Refuse(VAR page: A.Page);
+BEGIN IF issued = 0 THEN NEW(page); INC(issued) ELSE page := NIL END
+END Refuse;
+PROCEDURE Release(VAR page: A.Page);
+BEGIN FREE(page); INC(released)
+END Release;
+(* Page one is also the parent of page two. Its descendants must
+   still compete with the inline loop and the separately tracked run. *)
+PROCEDURE Interleave();
+VAR i: INTEGER; state: A.State;
+BEGIN
+  l.scopes := 1; l.depth := 1; l.bindings := 1; l.operations := 260; l.tasks := 0;
+  ASSERT(P.Open(c,l,root) = A.Ok); ASSERT(A.Bind(c,b) = A.Ok);
+  FOR i := 0 TO 259 DO
+    ASSERT(A.Reserve(c,b,root,i,A.Never,p[i],e) = A.Ok);
+    ASSERT(A.Commit(c,p[i]) = A.Ok)
+  END;
+  ASSERT(A.Reschedule(c,p[128],10,0) = A.Ok);
+  ASSERT(A.Reschedule(c,p[129],10,0) = A.Ok);
+  ASSERT(A.Reschedule(c,p[256],10,0) = A.Ok);
+  ASSERT(A.Reschedule(c,p[0],10,0) = A.Ok);
+  ASSERT(A.Reschedule(c,p[130],10,0) = A.Ok);
+  ASSERT(A.Reschedule(c,p[131],20,0) = A.Ok);
+  ASSERT(A.Next(c,10,1,s) = A.Pending);
+  ASSERT(A.Inspect(c,10,state) = A.Ok);
+  ASSERT((state.armed = 5) & (state.stops = 1) & (state.nextDeadline = 10));
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.route = 128);
+  ASSERT(A.RequestStop(c,p[129]) = A.Ok);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok);
+  ASSERT((stop.route = 129) & (stop.cause = A.Cancelled));
+  ASSERT(A.Next(c,10,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.route = 256); (* child-first *)
+  ASSERT(A.Next(c,10,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.route = 0);
+  ASSERT(A.Inspect(c,10,state) = A.Ok);
+  ASSERT((state.armed = 2) & (state.nextDeadline = 10)); (* visible-run *)
+  ASSERT(A.Next(c,10,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.route = 130);
+  ASSERT(A.Inspect(c,10,state) = A.Ok);
+  ASSERT((state.armed = 1) & (state.nextDeadline = 20)); (* restore-head *)
+  ASSERT(A.Next(c,19,8,s) = A.Empty);
+  ASSERT(A.Next(c,20,8,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok);
+  ASSERT((stop.route = 131) & (stop.cause = A.TimedOut));
+  ASSERT(A.NextStop(c,b,stop) = A.Empty);
+  (* A run on page two displaces page one. Its last ticket must survive. *)
+  ASSERT(A.Reschedule(c,p[132],30,20) = A.Ok);
+  FOR i := 257 TO 259 DO ASSERT(A.Reschedule(c,p[i],30,20) = A.Ok) END;
+  ASSERT(A.Reschedule(c,p[133],30,20) = A.Ok);
+  ASSERT(A.Next(c,30,3,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.route = 132);
+  FOR i := 257 TO 258 DO
+    ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.route = i)
+  END;
+  ASSERT(A.NextStop(c,b,stop) = A.Empty);
+  ASSERT(A.Next(c,30,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.route = 259);
+  ASSERT(A.Inspect(c,30,state) = A.Ok);
+  ASSERT((state.armed = 1) & (state.nextDeadline = 30) & state.immediate);
+  ASSERT(A.Next(c,30,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.route = 133);
+  FOR i := 0 TO 259 DO
+    ASSERT(A.Settle(c,p[i],A.Succeeded,0) = A.Ok); ASSERT(A.Retire(c,p[i]) = A.Ok)
+  END;
+  ASSERT(A.Shutdown(c) = A.Ok);
+  REPEAT rc := A.Next(c,30,8,s) UNTIL rc = A.Empty;
+  ASSERT(A.Unbind(c,b) = A.Ok); ASSERT(P.Close(c) = A.Ok)
+END Interleave;
+
+PROCEDURE Boundary();
+VAR i,k,j: INTEGER; ev: A.Event; state: A.State; child: A.Scope;
+BEGIN
+  l.operations := 10000; l.tasks := 1; l.scopes := 2; l.depth := 2;
+  ASSERT(P.Open(c,l,root) = A.Ok); ASSERT(A.Bind(c,b) = A.Ok);
+  FOR i := 0 TO 9999 DO
+    ASSERT(A.Reserve(c,b,root,i,1000000+i,p[i],ev) = A.Ok);
+    ASSERT(A.Commit(c,p[i]) = A.Ok)
+  END;
+  ASSERT(A.Inspect(c,0,state) = A.Ok);
+  ASSERT((state.operations = 10000) & (state.armed = 10000)); (* armed *)
+  ASSERT(A.Reserve(c,b,root,10001,1,p[0],ev) = A.Full);
+  FOR i := 0 TO 9999 DO
+    j := (i*7919) MOD 10000;
+    IF j MOD 4 = 0 THEN ASSERT(A.Reschedule(c,p[j],A.Never,0) = A.Ok)
+    ELSE ASSERT(A.Reschedule(c,p[j],5000000,0) = A.Ok) END
+  END;
+  ASSERT(A.Inspect(c,1009999,state) = A.Ok); ASSERT(state.armed = 7500);
+  ASSERT(A.Next(c,1009999,32,s) = A.Empty); ASSERT(A.NextStop(c,b,stop) = A.Empty);
+  FOR i := 0 TO 9999 BY 4 DO ASSERT(A.Reschedule(c,p[i],5000000,1009999) = A.Ok) END;
+  ASSERT(A.Reschedule(c,p[9999],2000000,1009999) = A.Ok);
+  ASSERT(A.Inspect(c,1009999,state) = A.Ok);
+  ASSERT((state.armed = 10000) & (state.nextDeadline = 2000000));
+  ASSERT(A.Reschedule(c,p[9999],5000000,1009999) = A.Ok);
+  ASSERT(A.Next(c,4999999,128,s) = A.Empty); ASSERT(A.NextStop(c,b,stop) = A.Empty);
+  k := 0;
+  WHILE k < 10000 DO
+    ASSERT(A.Next(c,5000000,8,s) = A.Pending);
+    ASSERT(A.Inspect(c,5000000,state) = A.Ok); ASSERT(state.stops = 8);
+    FOR i := 1 TO 8 DO
+      ASSERT(A.NextStop(c,b,stop) = A.Ok);
+      IF k < 7500 THEN j := (k DIV 3)*4 + k MOD 3 + 1 ELSE j := (k-7500)*4 END;
+      ASSERT((stop.cause = A.TimedOut) & (stop.route = j)); (* order *)
+      ASSERT(A.Reschedule(c,p[j],A.Never,5000000) = A.TimedOut);
+      ASSERT(A.Settle(c,stop.producer,A.Succeeded,0) = A.Ok);
+      ASSERT(A.Retire(c,stop.producer) = A.Ok); INC(k)
+    END
+  END;
+  ASSERT(A.Inspect(c,5000000,state) = A.Ok);
+  ASSERT((state.armed = 0) & (state.nextDeadline = A.Never) & (state.stops = 0));
+  ASSERT(A.Reschedule(c,p[1],1,5000000) = A.Stale);
+  ASSERT(A.Fork(c,root,6000000,child) = A.Ok);
+  ASSERT(A.Reserve(c,b,child,8,5500000,p[1],ev) = A.Ok);
+  ASSERT(A.Commit(c,p[1]) = A.Ok);
+  ASSERT(A.Reschedule(c,p[1],A.Never,5000000) = A.Ok);
+  ASSERT(A.Inspect(c,5000000,state) = A.Ok); ASSERT(state.nextDeadline = 6000000);
+  ASSERT(A.RequestStop(c,p[1]) = A.Ok);
+  ASSERT(A.Reschedule(c,p[1],7000000,5000000) = A.Cancelled);
+  ASSERT(A.Settle(c,p[1],A.Succeeded,0) = A.Ok); ASSERT(A.Retire(c,p[1]) = A.Ok);
+  ASSERT(A.Shutdown(c) = A.Ok);
+  REPEAT rc := A.Next(c,7000000,256,s) UNTIL rc = A.Empty;
+  ASSERT(A.ReleaseScope(c,child) = A.Ok);
+  ASSERT(A.Unbind(c,b) = A.Ok); ASSERT(P.Close(c) = A.Ok)
+END Boundary;
+
+(* No timers are armed. Shutdown still owes one scope visit, one
+   operation visit, cancellation delivery and a join. *)
+PROCEDURE Untimed();
+VAR state: A.State;
+BEGIN
+  l.scopes := 1; l.depth := 1; l.bindings := 1; l.operations := 129;
+  ASSERT(P.Open(c,l,root) = A.Ok); ASSERT(A.Bind(c,b) = A.Ok);
+  ASSERT(A.Reserve(c,b,root,1,A.Never,p[0],e) = A.Ok);
+  ASSERT(A.Commit(c,p[0]) = A.Ok);
+  ASSERT(A.Next(c,0,1,s) = A.Empty);
+  ASSERT(A.Inspect(c,0,state) = A.Ok);
+  ASSERT((state.armed = 0) & (state.nextDeadline = A.Never) & ~state.immediate);
+  ASSERT(A.Shutdown(c) = A.Ok);
+  ASSERT(A.Next(c,0,1,s) = A.Pending); (* untimed-stop *)
+  ASSERT(A.NextStop(c,b,stop) = A.Empty);
+  ASSERT(A.Next(c,0,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.cause = A.Cancelled);
+  ASSERT(A.Settle(c,p[0],A.Succeeded,0) = A.Ok); ASSERT(A.Retire(c,p[0]) = A.Ok);
+  REPEAT rc := A.Next(c,0,128,s) UNTIL rc = A.Empty;
+  ASSERT(A.Unbind(c,b) = A.Ok); ASSERT(P.Close(c) = A.Ok)
+END Untimed;
+
+(* Slot 129 and slot 1 share a route bucket. Preserve the tail across
+   renewal, including when no free operation credit remains. *)
+PROCEDURE RenewChain();
+VAR saved: A.Event; other: A.Producer; j: INTEGER;
+BEGIN
+  l.scopes := 1; l.depth := 1; l.bindings := 1; l.operations := 129; l.tasks := 0;
+  ASSERT(P.Open(c,l,root) = A.Ok); ASSERT(A.Bind(c,b) = A.Ok);
+  FOR j := 0 TO 127 DO
+    ASSERT(A.Reserve(c,b,root,j,A.Never,p[j],e) = A.Ok);
+    ASSERT(A.Commit(c,p[j]) = A.Ok)
+  END;
+  ASSERT(A.Reserve(c,b,root,129,0,p[128],saved) = A.Ok);
+  ASSERT(A.CommitLocal(c,p[128]) = A.Ok);
+  ASSERT(A.Settle(c,p[128],A.Succeeded,7) = A.Ok);
+  ASSERT(A.RenewTimeout(c,root,5,p[128],saved,r) = A.Ok);
+  ASSERT(A.Reserve(c,b,root,0,A.Never,other,e) = A.Busy); (* renew-chain *)
+  ASSERT(A.Next(c,5,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.route = 129);
+  FOR j := 0 TO 128 DO
+    ASSERT(A.Settle(c,p[j],A.Succeeded,0) = A.Ok);
+    ASSERT(A.Retire(c,p[j]) = A.Ok)
+  END;
+  ASSERT(A.Unbind(c,b) = A.Ok); ASSERT(A.Seal(c,root) = A.Ok);
+  ASSERT(A.Next(c,5,1,s) = A.Pending); ASSERT(P.Close(c) = A.Ok)
+END RenewChain;
+
+(* The task slot pushes timer 256 onto page two. Operation 256 is
+   still on page one. Cancel its scope before propagation reaches it. *)
+PROCEDURE Expiry();
+VAR i,n: INTEGER; child,g: A.Scope; batch: ARRAY 3 OF A.Settlement;
+    state: A.State; events: ARRAY 3 OF A.Event;
+BEGIN
+  l.operations := 257; l.tasks := 1; l.scopes := 2; l.depth := 2; l.bindings := 1;
+  ASSERT(P.Open(c,l,root) = A.Ok); ASSERT(A.Bind(c,b) = A.Ok);
+  ASSERT(A.Fork(c,root,A.Never,child) = A.Ok);
+  FOR i := 0 TO 256 DO
+    g := root; IF i = 255 THEN g := child END;
+    ASSERT(A.Reserve(c,b,g,i,A.Never,p[i],e) = A.Ok);
+    ASSERT(A.CommitLocal(c,p[i]) = A.Ok);
+    IF i >= 254 THEN events[i-254] := e; ASSERT(A.Reschedule(c,p[i],5,0) = A.Ok) END
+  END;
+  ASSERT(A.CancelScope(c,child) = A.Ok);
+  ASSERT(A.Next(c,5,6,s) = A.Pending);
+  ASSERT(A.Inspect(c,5,state) = A.Ok);
+  ASSERT((state.stops = 3) & (state.armed = 0));
+  ASSERT(A.SettleStops(c,b,2,batch,n) = A.Ok);
+  ASSERT((n = 2) & A.Matches(batch[0],p[254]) & A.Matches(batch[1],p[255]));
+  ASSERT(A.SettleStops(c,b,3,batch,n) = A.Ok);
+  ASSERT((n = 1) & A.Matches(batch[0],p[256]));
+  ASSERT(A.NextStop(c,b,stop) = A.Empty);
+  FOR i := 0 TO 2 DO
+    ASSERT(A.Observe(c,events[i],r) = A.Ok);
+    IF i = 1 THEN ASSERT(r.outcome = A.Cancelled) (* expiry-winner *)
+    ELSE ASSERT(r.outcome = A.TimedOut) END;
+    ASSERT(A.Retire(c,p[254+i]) = A.Ok);
+    ASSERT(A.Observe(c,events[i],r) = A.Stale)
+  END;
+  FOR i := 0 TO 253 DO
+    ASSERT(A.Settle(c,p[i],A.Succeeded,0) = A.Ok); ASSERT(A.Retire(c,p[i]) = A.Ok)
+  END;
+  ASSERT(A.Shutdown(c) = A.Ok);
+  REPEAT rc := A.Next(c,5,32,s) UNTIL rc = A.Empty;
+  ASSERT(A.ReleaseScope(c,child) = A.Ok);
+  ASSERT(A.Unbind(c,b) = A.Ok); ASSERT(P.Close(c) = A.Ok)
+END Expiry;
+
+(* A route may outlive several producers. Neither the route nor its
+   destination alone authorizes a receipt. Reuse the slot without a target. *)
+PROCEDURE Destinations();
+VAR a,z: A.Target; old: A.Producer; items: ARRAY 1 OF A.Settlement;
+    first: A.Settlement; n: INTEGER;
+BEGIN
+  NEW(a); NEW(z); ASSERT((a # NIL) & (z # NIL));
+  l.operations := 129; l.tasks := 0; l.scopes := 1; l.depth := 1; l.bindings := 1;
+  ASSERT(P.Open(c,l,root) = A.Ok); ASSERT(A.Bind(c,b) = A.Ok);
+  ASSERT(A.Reserve(c,b,root,17,0,p[0],e) = A.Ok);
+  ASSERT(A.CommitTo(c,p[0],NIL,11) = A.Invalid);
+  ASSERT(A.CommitTo(c,p[0],a,0) = A.Invalid);
+  ASSERT(A.CommitTo(c,p[0],a,11) = A.Ok);
+  ASSERT(A.CommitTo(c,p[0],z,12) = A.Busy);
+  ASSERT(A.SettleStops(c,b,1,items,n) = A.Ok); ASSERT(n = 1);
+  first := items[0]; old := p[0];
+  ASSERT((first.target = a) & (first.generation = 11) & A.Matches(first,old));
+  ASSERT(A.RenewTimeout(c,root,5,p[0],e,r) = A.Ok);
+  ASSERT(A.RequestStop(c,p[0]) = A.Ok);
+  ASSERT(A.SettleStops(c,b,1,items,n) = A.Ok); ASSERT(n = 1);
+  ASSERT((items[0].target = a) & (items[0].generation = 11)); (* destination *)
+  ASSERT(A.Matches(items[0],p[0]) & ~A.Matches(first,p[0]) & ~A.Matches(items[0],old));
+  ASSERT(A.TakeResult(c,p[0],e,r) = A.Ok); ASSERT(r.outcome = A.Cancelled);
+  ASSERT(A.Reserve(c,b,root,17,0,p[0],e) = A.Ok);
+  ASSERT(A.CommitTo(c,p[0],z,12) = A.Ok);
+  ASSERT(A.SettleStops(c,b,1,items,n) = A.Ok); ASSERT(n = 1);
+  ASSERT((items[0].target = z) & (items[0].generation = 12) & ~A.Matches(first,p[0]));
+  ASSERT(A.Retire(c,p[0]) = A.Ok);
+  ASSERT(A.Reserve(c,b,root,17,0,p[0],e) = A.Ok);
+  ASSERT(A.CommitLocal(c,p[0]) = A.Ok);
+  ASSERT(A.SettleStops(c,b,1,items,n) = A.Ok); ASSERT(n = 1);
+  ASSERT((items[0].target = NIL) & (items[0].generation = 0));
+  ASSERT(A.Retire(c,p[0]) = A.Ok);
+  ASSERT(A.Unbind(c,b) = A.Ok); ASSERT(A.Seal(c,root) = A.Ok);
+  ASSERT(A.Next(c,0,1,s) = A.Pending); ASSERT(P.Close(c) = A.Ok);
+  FREE(a); FREE(z)
+END Destinations;
+
+PROCEDURE main(): INTEGER;
+VAR pass: INTEGER; stale: A.Producer; state: A.State;
+BEGIN
+  Untimed();
+  l.scopes := 1; l.depth := 1; l.bindings := 1; l.operations := 1025;
+  ASSERT(A.OpenPaged(c,l,root,Refuse,Release) = A.NoSpace);
+  ASSERT((issued = 1) & (released = 1));
+  ASSERT(A.ClosePaged(c,Release) = A.Closed);
+  ASSERT(P.Open(c,l,root) = A.Ok); ASSERT(A.Bind(c,b) = A.Ok);
+  FOR i := 0 TO 1024 DO
+    ASSERT(A.Reserve(c,b,root,i*1025,A.Never,p[i],e) = A.Ok);
+    ASSERT(A.Commit(c,p[i]) = A.Ok) (* page-identity *)
+  END;
+  old := e;
+  (* Equal offsets on different pages must never resolve to one cell. *)
+  ASSERT(A.Check(c,p[1024],0) = A.Ok);
+  ASSERT(A.Check(c,p[256],0) = A.Ok); (* switch page *)
+  ASSERT(A.Check(c,p[256],0) = A.Ok);
+  ASSERT(A.Check(c,p[1024],0) = A.Ok);
+  ASSERT(A.Reserve(c,b,root,0,A.Never,p[0],e) = A.Busy); (* pages *)
+  ASSERT(A.Reserve(c,b,root,1,A.Never,p[0],e) = A.Full);
+  ASSERT(A.Settle(c,p[1024],A.Succeeded,42) = A.Ok);
+  ASSERT(A.Observe(c,old,r) = A.Ok); ASSERT(r.reason = 42);
+  stale := p[1024];
+  ASSERT(A.Retire(c,p[1024]) = A.Ok);
+  ASSERT(A.Reserve(c,b,root,9,1,p[1024],e) = A.Ok);
+  ASSERT(A.Observe(c,old,r) = A.Stale); ASSERT(A.Commit(c,p[1024]) = A.Ok);
+  (* A stale identity must neither advance time nor stop its replacement. *)
+  ASSERT(A.Check(c,stale,99) = A.Stale);
+  ASSERT(A.RequestStop(c,stale) = A.Stale);
+  ASSERT(A.Settle(c,stale,A.Failed,0) = A.Stale);
+  ASSERT(A.Check(c,p[1024],0) = A.Ok);
+  ASSERT(A.Next(c,1,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.cause = A.TimedOut);
+  ASSERT(A.Settle(c,p[1024],A.Succeeded,0) = A.Ok);
+  ASSERT(A.Retire(c,p[1024]) = A.Ok);
+  ASSERT(A.Reserve(c,b,root,9,2,p[1024],e) = A.Ok);
+  ASSERT(A.Commit(c,p[1024]) = A.Ok);
+  ASSERT(A.Reschedule(c,p[1024],3,1) = A.Ok);
+  ASSERT(A.Check(c,p[1024],0) = A.Invalid);
+  ASSERT(A.Check(c,p[1024],2) = A.Ok);
+  ASSERT(A.Reschedule(c,p[1024],4,3) = A.TimedOut);
+  ASSERT(A.Check(c,p[1024],3) = A.TimedOut);
+  ASSERT(A.RequestStop(c,p[1024]) = A.Ok);
+  ASSERT(A.Reschedule(c,p[1024],4,3) = A.TimedOut);
+  ASSERT(A.Inspect(c,3,state) = A.Ok);
+  ASSERT((state.stops = 1) & (state.armed = 0));
+  ASSERT(A.NextStop(c,b,stop) = A.Ok); ASSERT(stop.cause = A.TimedOut);
+  ASSERT(A.NextStop(c,b,stop) = A.Empty);
+  ASSERT(A.Settle(c,p[1024],A.Succeeded,42) = A.Ok);
+  ASSERT(A.Observe(c,e,r) = A.Ok); ASSERT((r.outcome = A.TimedOut) & (r.reason = 42));
+  ASSERT(A.Retire(c,p[1024]) = A.Ok);
+  ASSERT(A.Reserve(c,b,root,9,4,p[1024],e) = A.Ok);
+  ASSERT(A.Commit(c,p[1024]) = A.Ok);
+  ASSERT(A.Shutdown(c) = A.Ok); ASSERT(P.Close(c) = A.Busy);
+  ASSERT(A.Check(c,p[1024],4) = A.Cancelled);
+  FOR i := 0 TO 1024 DO
+    ASSERT(A.Settle(c,p[i],A.Succeeded,0) = A.Ok);
+    ASSERT(A.Retire(c,p[i]) = A.Ok)
+  END;
+  REPEAT rc := A.Next(c,4,32,s) UNTIL rc = A.Empty;
+  ASSERT(A.Unbind(c,b) = A.Ok); ASSERT(P.Close(c) = A.Ok);
+  (* Reopen the same context with one external page, twice. *)
+  l.operations := 129;
+  FOR pass := 1 TO 2 DO
+    ASSERT(P.Open(c,l,root) = A.Ok); ASSERT(A.Bind(c,b) = A.Ok);
+    FOR i := 0 TO 128 DO
+      ASSERT(A.Reserve(c,b,root,i,A.Never,p[i],e) = A.Ok);
+      ASSERT(A.Commit(c,p[i]) = A.Ok)
+    END;
+    ASSERT(A.RequestStop(c,stale) = A.Stale);
+    ASSERT(A.Check(c,p[128],0) = A.Ok);
+    stale := p[128];
+    FOR i := 0 TO 128 DO
+      ASSERT(A.Settle(c,p[i],A.Succeeded,0) = A.Ok);
+      ASSERT(A.Retire(c,p[i]) = A.Ok)
+    END;
+    ASSERT(A.Shutdown(c) = A.Ok);
+    REPEAT rc := A.Next(c,0,32,s) UNTIL rc = A.Empty;
+    ASSERT(A.Unbind(c,b) = A.Ok); ASSERT(P.Close(c) = A.Ok)
+  END;
+  Boundary(); Interleave(); RenewChain(); Expiry(); Destinations()
+RETURN 0 END main;
+END Main.

@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Async;
 IMPORT R := Reactor;
 
@@ -5,15 +7,19 @@ CONST
   Ok* = 0; Empty* = 1; Full* = 2; Invalid* = 3; Closed* = 4;
   Pending* = 5; Runnable* = 6; Running* = 7; Waiting* = 8; Sleeping* = 9;
   Succeeded* = 10; Failed* = 11; Cancelled* = 12;
+  (* LIMITS.md#fixed-capacity and LIMITS.md#integer-identity *)
   MaxCapacity* = 128; Last = 9223372036854775807;
 
 TYPE
+  (** Dispatched task and any delivered future result. *)
   Step* = RECORD id*, context*, future*, outcome*, value*: INTEGER END;
+  (** Collected task or future outcome and value. *)
   Result* = RECORD id*, outcome*, value*: INTEGER END;
   Slot = RECORD
     task: BOOLEAN;
     id, state, value, context, ticket, peer: INTEGER
   END;
+  (** Caller-owned cooperative scope; keep live runtimes in place. *)
   Runtime* = RECORD
     loop: R.Loop;
     slots: ARRAY MaxCapacity OF Slot;
@@ -25,10 +31,12 @@ VAR issued, lastOwner: INTEGER;
 
 (* Adapter ownership survives collection and shutdown. Reopening the same
    runtime keeps its identity. Individual operation ids are never reused. *)
+(** Return the runtime owner identity, or zero before the first successful Open. *)
 PROCEDURE Identity*(VAR rt: Runtime): INTEGER;
 RETURN rt.owner
 END Identity;
 
+(** Open a drained runtime with a capacity from 1 through MaxCapacity; retain its identity across reopening. *)
 PROCEDURE Open*(VAR rt: Runtime; capacity: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -53,10 +61,12 @@ BEGIN
 RETURN i
 END Find;
 
+(** Count live slots, including terminal results awaiting collection. *)
 PROCEDURE Active*(VAR rt: Runtime): INTEGER;
 RETURN rt.live
 END Active;
 
+(** Return the state of a live task or future, or Invalid for an unknown identity. *)
 PROCEDURE Status*(VAR rt: Runtime; id: INTEGER): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
@@ -93,10 +103,12 @@ BEGIN
 RETURN status
 END Create;
 
+(** Reserve a pending future and write its identity only on success. *)
 PROCEDURE Start*(VAR rt: Runtime; VAR future: INTEGER): INTEGER;
 RETURN Create(rt, FALSE, 0, future)
 END Start;
 
+(** Create a runnable task with the given continuation context. *)
 PROCEDURE Spawn*(VAR rt: Runtime; context: INTEGER; VAR task: INTEGER): INTEGER;
 RETURN Create(rt, TRUE, context, task)
 END Spawn;
@@ -111,6 +123,7 @@ BEGIN
 RETURN status
 END Queue;
 
+(** Queue a running task for another turn with the given continuation context. *)
 PROCEDURE Yield*(VAR rt: Runtime; task, context: INTEGER): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
@@ -122,6 +135,7 @@ BEGIN
 RETURN status
 END Yield;
 
+(** Suspend a running task until an absolute nonnegative deadline. *)
 PROCEDURE Sleep*(VAR rt: Runtime; task, deadline, context: INTEGER): INTEGER;
 VAR i, status, ticket: INTEGER;
 BEGIN
@@ -136,6 +150,7 @@ BEGIN
 RETURN status
 END Sleep;
 
+(** Settle a pending future with a terminal outcome and value, waking its waiter if attached. *)
 PROCEDURE Resolve*(VAR rt: Runtime; future, outcome, value: INTEGER): INTEGER;
 VAR i, t, status: INTEGER;
 BEGIN
@@ -150,6 +165,7 @@ BEGIN
 RETURN status
 END Resolve;
 
+(** Attach a running task to one future and resume it with the supplied continuation context. *)
 PROCEDURE Await*(VAR rt: Runtime; task, future, context: INTEGER): INTEGER;
 VAR t, f, status: INTEGER;
 BEGIN
@@ -170,6 +186,7 @@ PROCEDURE Drop(VAR rt: Runtime; i: INTEGER);
 BEGIN rt.slots[i].id := 0; DEC(rt.live)
 END Drop;
 
+(** Advance time and dispatch at most one task; only Ok writes step and consumes an attached settled future. *)
 PROCEDURE Next*(VAR rt: Runtime; now: INTEGER; VAR step: Step): INTEGER;
 VAR token, i, f, status: INTEGER;
 BEGIN
@@ -194,6 +211,7 @@ BEGIN
 RETURN status
 END Next;
 
+(** Finish a running task with a terminal outcome and value. *)
 PROCEDURE Complete*(VAR rt: Runtime; task, outcome, value: INTEGER): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
@@ -206,6 +224,7 @@ END Complete;
 
 (* A completion already queued for a cancelled task becomes collectible
    again. Never overwrite a successful result with a later cancellation. *)
+(** Cancel an unfinished task or future; an attached future result remains collectible. *)
 PROCEDURE Cancel*(VAR rt: Runtime; id: INTEGER): INTEGER;
 VAR i, f, status: INTEGER;
 BEGIN
@@ -224,6 +243,7 @@ BEGIN
 RETURN status
 END Cancel;
 
+(** Collect an unattached terminal result once, freeing its slot; leave result unchanged on refusal. *)
 PROCEDURE Take*(VAR rt: Runtime; id: INTEGER; VAR result: Result): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
@@ -238,6 +258,7 @@ BEGIN
 RETURN status
 END Take;
 
+(** Stop admission and cancel unfinished work while retaining terminal results for draining. *)
 PROCEDURE Shutdown*(VAR rt: Runtime): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
@@ -261,6 +282,7 @@ BEGIN
 RETURN status
 END Shutdown;
 
+(** Collect one remaining result after shutdown, or return Closed once drained. *)
 PROCEDURE Drain*(VAR rt: Runtime; VAR result: Result): INTEGER;
 VAR i, status: INTEGER;
 BEGIN

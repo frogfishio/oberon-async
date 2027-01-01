@@ -1,0 +1,22 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT IO, Console := IO.Console, A := Async;
+VAR rt: A.Runtime; step: A.Step; result: A.Result; task, future: INTEGER;
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(A.Open(rt, 4) = A.Ok);
+  ASSERT(A.Spawn(rt, 10, task) = A.Ok);
+  ASSERT(A.Next(rt, 0, step) = A.Ok);
+  ASSERT(A.Start(rt, future) = A.Ok);
+  ASSERT(A.Await(rt, task, future, 11) = A.Ok);
+  ASSERT(A.Resolve(rt, future, A.Succeeded, 42) = A.Ok);
+  ASSERT(A.Next(rt, 1, step) = A.Ok);
+  ASSERT((step.id = task) & (step.context = 11) & (step.value = 42));
+  ASSERT(A.Complete(rt, task, A.Succeeded, step.value) = A.Ok);
+  ASSERT(A.Take(rt, task, result) = A.Ok);
+  ASSERT(result.value = 42);
+  ASSERT(A.Shutdown(rt) = A.Ok);
+  ASSERT(Console.PrintLine("result 42") = IO.Ok)
+RETURN 0 END main;
+END Main.

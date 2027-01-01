@@ -45,3 +45,11 @@ Keep one live Runtime by VAR. A resumed task consumes its awaited result in Next
 - [ ] Budget shared future and task slots before admission. Reject excess calls without partially starting children. Own one terminal result per request. Test cancellation during queueing, active transport and renewal, then drain and prove Active returns zero. Keep operation identity and uncertain write outcome in the driver.
 
 See the [dependency gates](../oberon-ecosystem/specifications/RESIDIUUM.md).
+
+Pattern disposition: Reuses checked identity for stale task and future IDs; task scheduling and completion ownership are library-specific.
+
+## Paged external operations
+
+- [x] Admit 10,000 simultaneous socket watches on one structured context and driver. Keep inline clients heap-free.
+- [x] Scale concurrent deadlines beyond the shared Reactor timer limit. Exercise 10,000 independent expiries, cancellation, rescheduling and timer storms alongside TCP readiness. Preserve reservation failure atomicity.
+- [ ] Measure elapsed deadline lateness on a reserved host. Separate eligibility, cancellation delivery and receipt collection.

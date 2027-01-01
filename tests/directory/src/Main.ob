@@ -1,0 +1,59 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT A := Async.Structured, P := Async.Paged;
+
+(* Force two overflow digits, including a task-offset timer crossing
+   the same boundary one slot before its operation. *)
+CONST DirectEnd = 129*128; Deep = (1+128*17)*128; Count = Deep+1;
+VAR c: A.Context; root: A.Scope; b: A.Binding; l: A.Limits;
+    p: ARRAY Count OF A.Producer; issued,released: INTEGER;
+
+PROCEDURE Limited(VAR page: A.Page);
+BEGIN
+  IF issued < 130 THEN NEW(page); ASSERT(page # NIL); INC(issued) ELSE page := NIL END
+END Limited;
+
+PROCEDURE Release(VAR page: A.Page);
+BEGIN FREE(page); INC(released)
+END Release;
+
+PROCEDURE main(): INTEGER;
+VAR i,rc: INTEGER; e: A.Event; s: A.Step; t: A.Stop; state: A.State; old: A.Producer;
+BEGIN
+  l.scopes := 1; l.depth := 1; l.bindings := 1; l.tasks := 1; l.operations := Count;
+  ASSERT(A.OpenPaged(c,l,root,Limited,Release) = A.NoSpace);
+  ASSERT((issued = 130) & (released = issued));
+  ASSERT(P.Open(c,l,root) = A.Ok); ASSERT(A.Bind(c,b) = A.Ok);
+  FOR i := 0 TO Count-1 DO
+    ASSERT(A.Reserve(c,b,root,i,A.Never,p[i],e) = A.Ok); (* all-slots *)
+    ASSERT(A.Commit(c,p[i]) = A.Ok)
+  END;
+  ASSERT(A.Check(c,p[128],0) = A.Ok);
+  ASSERT(A.Check(c,p[DirectEnd],0) = A.Ok);
+  ASSERT(A.Check(c,p[Deep],0) = A.Ok);
+  ASSERT(A.Reschedule(c,p[Deep],10,0) = A.Ok);
+  ASSERT(A.Reschedule(c,p[DirectEnd-1],10,0) = A.Ok);
+  ASSERT(A.Reschedule(c,p[Deep-1],10,0) = A.Ok);
+  ASSERT(A.RequestStop(c,p[Deep-1]) = A.Ok);
+  ASSERT(A.NextStop(c,b,t) = A.Ok); ASSERT((t.route = Deep-1) & (t.cause = A.Cancelled));
+  ASSERT(A.Next(c,10,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,t) = A.Ok); ASSERT((t.route = Deep) & (t.cause = A.TimedOut));
+  ASSERT(A.Next(c,10,1,s) = A.Pending);
+  ASSERT(A.NextStop(c,b,t) = A.Ok); ASSERT((t.route = DirectEnd-1) & (t.cause = A.TimedOut));
+  ASSERT(A.Inspect(c,10,state) = A.Ok);
+  ASSERT((state.stops = 0) & (state.armed = 0) & (state.nextDeadline = A.Never));
+  old := p[Deep];
+  ASSERT(A.Settle(c,old,A.Succeeded,0) = A.Ok); ASSERT(A.Retire(c,old) = A.Ok);
+  ASSERT(A.Reserve(c,b,root,Deep,20,p[Deep],e) = A.Ok);
+  ASSERT(A.Commit(c,p[Deep]) = A.Ok);
+  ASSERT(A.RequestStop(c,old) = A.Stale); ASSERT(A.Check(c,p[Deep],10) = A.Ok);
+  FOR i := 0 TO Count-1 DO
+    ASSERT(A.Settle(c,p[i],A.Succeeded,0) = A.Ok);
+    ASSERT(A.Retire(c,p[i]) = A.Ok)
+  END;
+  ASSERT(A.Shutdown(c) = A.Ok);
+  REPEAT rc := A.Next(c,10,256,s) UNTIL rc = A.Empty;
+  ASSERT(A.Unbind(c,b) = A.Ok); ASSERT(P.Close(c) = A.Ok)
+RETURN 0 END main;
+END Main.

@@ -1,0 +1,17 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Async.Paged;
+IMPORT A := Async.Structured;
+PROCEDURE Allocate(VAR p: A.Page);
+BEGIN NEW(p)
+END Allocate;
+PROCEDURE Release(VAR p: A.Page);
+BEGIN FREE(p)
+END Release;
+(** Preallocate the requested external operation capacity. *)
+PROCEDURE Open*(VAR c: A.Context; l: A.Limits; VAR root: A.Scope): INTEGER;
+RETURN A.OpenPaged(c,l,root,Allocate,Release) END Open;
+(** Release a fully drained paged context. *)
+PROCEDURE Close*(VAR c: A.Context): INTEGER;
+RETURN A.ClosePaged(c,Release) END Close;
+END Async.Paged.

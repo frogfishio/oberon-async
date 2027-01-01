@@ -1,0 +1,449 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT A := Async.Structured;
+TYPE
+  Source = RECORD
+    b: A.Binding; p: A.Producer; e: A.Event;
+    bytes: ARRAY 2 OF BYTE; count, cleanup: INTEGER; attached: BOOLEAN
+  END;
+  Session = RECORD
+    c: A.Context; root,branch,child: A.Scope; task: A.Task; src: Source; now: INTEGER
+  END;
+VAR one,two: Session;
+
+PROCEDURE Start(VAR s: Session);
+VAR l: A.Limits; step: A.Step;
+BEGIN
+  l.scopes := 3; l.depth := 3; l.bindings := 1; l.operations := 1; l.tasks := 1;
+  s.now := 0;
+  ASSERT(A.Open(s.c,l,s.root) = A.Ok);
+  ASSERT(A.Bind(s.c,s.src.b) = A.Ok);
+  ASSERT(A.Fork(s.c,s.root,A.Never,s.branch) = A.Ok);
+  ASSERT(A.Fork(s.c,s.branch,A.Never,s.child) = A.Ok);
+  ASSERT(A.Spawn(s.c,s.root,7,A.Never,s.task) = A.Ok);
+  ASSERT(A.Next(s.c,0,1,step) = A.Ok); ASSERT(step.label = 7);
+  ASSERT(A.Next(s.c,0,1,step) = A.Busy)
+END Start;
+
+PROCEDURE Launch(VAR s: Session; d: INTEGER);
+BEGIN
+  ASSERT(A.Reserve(s.c,s.src.b,s.child,7,d,s.src.p,s.src.e) = A.Ok);
+  ASSERT(A.Commit(s.c,s.src.p) = A.Ok);
+  s.src.attached := TRUE; s.src.count := 0; s.src.cleanup := 0
+END Launch;
+
+PROCEDURE Write(VAR s: Session; now: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  rc := A.Check(s.c,s.src.p,now);
+  IF rc = A.Ok THEN
+    ASSERT(s.src.attached); ASSERT(s.src.count = 0);
+    s.src.bytes[0] := 11; s.src.bytes[1] := 22; s.src.count := 2
+  END
+RETURN rc END Write;
+
+(* Failure keeps the data and the external membership. *)
+PROCEDURE Detach(VAR s: Session; fail: BOOLEAN);
+BEGIN
+  ASSERT(s.src.attached);
+  IF fail THEN s.src.cleanup := 71
+  ELSE
+    s.src.attached := FALSE;
+    ASSERT(A.Settle(s.c,s.src.p,A.Succeeded,19) = A.Ok)
+  END
+END Detach;
+
+PROCEDURE Take(VAR s: Session; VAR dst: ARRAY OF BYTE; VAR code,cleanup: INTEGER): INTEGER;
+VAR r: A.Result; rc,i: INTEGER;
+BEGIN
+  rc := A.Observe(s.c,s.src.e,r);
+  IF rc = A.Ok THEN
+    IF LEN(dst) < s.src.count THEN rc := A.NoSpace
+    ELSE
+      rc := A.Retire(s.c,s.src.p);
+      IF rc = A.Ok THEN
+        FOR i := 0 TO s.src.count-1 DO dst[i] := s.src.bytes[i] END;
+        code := r.outcome; cleanup := s.src.cleanup
+      END
+    END
+  END
+RETURN rc END Take;
+
+PROCEDURE RunOwner(VAR s: Session; label,cause: INTEGER);
+VAR step: A.Step; n,rc: INTEGER;
+BEGIN
+  REPEAT
+    rc := A.Next(s.c,s.now,1,step); INC(n); ASSERT(n < 32)
+  UNTIL rc # A.Pending;
+  ASSERT(rc = A.Ok); ASSERT((step.label = label) & (step.cause = cause))
+END RunOwner;
+
+PROCEDURE Seal(VAR s: Session);
+BEGIN
+  ASSERT(A.Seal(s.c,s.child) = A.Ok);
+  ASSERT(A.Seal(s.c,s.branch) = A.Ok)
+END Seal;
+
+PROCEDURE Finish(VAR s: Session);
+VAR r: A.Result; step: A.Step; n,rc: INTEGER;
+BEGIN
+  ASSERT(A.Finish(s.c,s.task,A.Succeeded,42) = A.Ok);
+  ASSERT(A.TakeTask(s.c,s.task,r) = A.Ok); ASSERT(r.reason = 42);
+  ASSERT(A.Unbind(s.c,s.src.b) = A.Ok);
+  ASSERT(A.Shutdown(s.c) = A.Ok);
+  REPEAT
+    rc := A.Next(s.c,s.now,1,step); INC(n); ASSERT(n < 32);
+    ASSERT(rc # A.Ok)
+  UNTIL rc # A.Pending;
+  ASSERT(rc = A.Empty); ASSERT(A.Joined(s.c,s.root));
+  ASSERT(A.ReleaseScope(s.c,s.child) = A.Ok); ASSERT(A.ReleaseScope(s.c,s.branch) = A.Ok);
+  ASSERT(A.Close(s.c) = A.Ok); ASSERT(A.Close(s.c) = A.Closed)
+END Finish;
+
+PROCEDURE Refusal(VAR s: Session);
+VAR p: A.Producer; e: A.Event; state: A.State; dummy: A.Result; spare: A.Binding;
+BEGIN
+  Start(s);
+  ASSERT(A.Bind(s.c,spare) = A.Full);
+  ASSERT(A.Reserve(s.c,s.src.b,s.child,7,-2,p,e) = A.Invalid);
+  ASSERT(A.Reserve(s.c,s.src.b,s.child,7,42,p,e) = A.Ok);
+  ASSERT(A.Reserve(s.c,s.src.b,s.child,7,43,p,e) = A.Busy);
+  ASSERT(A.Reserve(s.c,s.src.b,s.child,8,43,p,e) = A.Full);
+  ASSERT(A.Await(s.c,s.task,e,A.Never,0) = A.Stale);
+  ASSERT(A.Check(s.c,p,0) = A.Busy);
+  ASSERT(A.Rollback(s.c,p) = A.Ok);
+  ASSERT(A.Inspect(s.c,0,state) = A.Ok);
+  ASSERT((state.operations = 0) & ~state.immediate & (state.nextDeadline = A.Never)); (* X01 *)
+  Launch(s,42);
+  ASSERT(A.Observe(s.c,e,dummy) = A.Stale);
+  ASSERT(A.Commit(s.c,p) = A.Stale); ASSERT(A.Rollback(s.c,s.src.p) = A.Busy);
+  ASSERT(A.Reserve(s.c,s.src.b,s.child,8,43,s.src.p,s.src.e) = A.Full);
+  ASSERT(A.Check(s.c,s.src.p,0) = A.Ok);
+  ASSERT(A.RequestStop(s.c,s.src.p) = A.Ok);
+  Detach(s,FALSE); ASSERT(A.Observe(s.c,s.src.e,dummy) = A.Ok);
+  ASSERT(dummy.outcome = A.Cancelled); ASSERT(A.Retire(s.c,s.src.p) = A.Ok);
+  Finish(s)
+END Refusal;
+
+PROCEDURE JoinOrder(VAR s: Session; early: BOOLEAN);
+VAR event: A.Event; p: A.Producer; e: A.Event;
+BEGIN
+  Start(s); Launch(s,A.Never);
+  (* All operation and task slots are occupied. No heap is necessary. *)
+  ASSERT(A.Reserve(s.c,s.src.b,s.child,8,A.Never,p,e) = A.Full);
+  Seal(s); ASSERT(A.JoinEvent(s.c,s.child,event) = A.Ok);
+  IF early THEN Detach(s,FALSE) END;
+  ASSERT(A.Await(s.c,s.task,event,A.Never,8) = A.Ok);
+  IF ~early THEN Detach(s,FALSE) END;
+  RunOwner(s,8,A.Ok);
+  ASSERT(A.Joined(s.c,s.child)); (* X02 *)
+  IF early THEN
+    ASSERT(A.Await(s.c,s.task,event,A.Never,9) = A.Ok); RunOwner(s,9,A.Ok)
+  END;
+  ASSERT(A.ReleaseScope(s.c,s.child) = A.Busy);
+  ASSERT(A.Retire(s.c,s.src.p) = A.Ok);
+  Finish(s)
+END JoinOrder;
+
+PROCEDURE Cancellation(VAR s: Session);
+VAR stop: A.Stop; step: A.Step; dst: ARRAY 2 OF BYTE; outcome,cleanup,i: INTEGER;
+BEGIN
+  Start(s); Launch(s,42); ASSERT(Write(s,1) = A.Ok);
+  ASSERT(A.Await(s.c,s.task,s.src.e,A.Never,11) = A.Ok);
+  ASSERT(A.CancelScope(s.c,s.branch) = A.Ok); ASSERT(A.CancelScope(s.c,s.branch) = A.Ok);
+  ASSERT(A.NextStop(s.c,s.src.b,stop) = A.Empty);
+  ASSERT(A.Check(s.c,s.src.p,2) = A.Cancelled); (* X03 *)
+  ASSERT(A.RequestStop(s.c,s.src.p) = A.Ok);
+  ASSERT(A.NextStop(s.c,s.src.b,stop) = A.Ok);
+  ASSERT((stop.route = 7) & (stop.cause = A.Cancelled));
+  Detach(s,TRUE);
+  FOR i := 1 TO 8 DO ASSERT(A.Next(s.c,2,1,step) # A.Ok) END;
+  ASSERT(A.NextStop(s.c,s.src.b,stop) = A.Empty);
+  ASSERT(A.Check(s.c,stop.producer,2) = A.Cancelled);
+  ASSERT(~A.Joined(s.c,s.child) & ~A.Joined(s.c,s.branch));
+  ASSERT(A.Close(s.c) = A.Busy); ASSERT(A.Retire(s.c,s.src.p) = A.Busy);
+  Detach(s,FALSE);
+  ASSERT(A.Settle(s.c,s.src.p,A.Failed,0) = A.Busy); (* X04 *)
+  ASSERT(A.Retire(s.c,s.src.p) = A.Busy);
+  s.now := 2; RunOwner(s,11,A.Ok);
+  ASSERT(A.Unbind(s.c,s.src.b) = A.Busy);
+  ASSERT(Take(s,dst,outcome,cleanup) = A.Ok);
+  ASSERT((outcome = A.Cancelled) & (cleanup = 71) & (dst[0] = 11) & (dst[1] = 22));
+  ASSERT(Take(s,dst,outcome,cleanup) = A.Stale); Finish(s)
+END Cancellation;
+
+PROCEDURE Reject(VAR s: Session; p: A.Producer; e: A.Event; b: A.Binding);
+VAR state: A.State; result: A.Result;
+BEGIN
+  ASSERT(A.Check(s.c,p,42) = A.Stale); (* X05 *)
+  ASSERT(A.RequestStop(s.c,p) = A.Stale);
+  ASSERT(A.Settle(s.c,p,A.Failed,0) = A.Stale);
+  ASSERT(A.Await(s.c,s.task,e,A.Never,13) = A.Stale);
+  ASSERT(A.Observe(s.c,e,result) = A.Stale);
+  ASSERT(A.Retire(s.c,p) = A.Stale); ASSERT(A.Unbind(s.c,b) = A.Stale);
+  ASSERT(A.Inspect(s.c,0,state) = A.Ok);
+  ASSERT((state.operations = 1) & (state.stops = 0) & ~state.immediate);
+  ASSERT(A.Check(s.c,s.src.p,0) = A.Ok);
+  Detach(s,FALSE); ASSERT(A.Retire(s.c,s.src.p) = A.Ok); Finish(s)
+END Reject;
+
+PROCEDURE Sessions();
+VAR p: A.Producer; e: A.Event; b: A.Binding;
+BEGIN
+  Start(one); Start(two); Launch(one,42); Launch(two,42);
+  p := one.src.p; e := one.src.e; b := one.src.b;
+  Detach(one,FALSE); ASSERT(A.Retire(one.c,p) = A.Ok); Finish(one);
+  Start(one); Launch(one,42);
+  Reject(two,p,e,b); Reject(one,p,e,b)
+END Sessions;
+
+PROCEDURE Race(VAR s: Session; now,expected: INTEGER);
+VAR r: A.Result; stop: A.Stop;
+BEGIN
+  Start(s); Launch(s,42); s.now := now;
+  IF expected = A.Cancelled THEN ASSERT(A.CancelScope(s.c,s.branch) = A.Ok) END;
+  IF expected = A.Succeeded THEN ASSERT(A.Check(s.c,s.src.p,now) = A.Ok)
+  ELSE
+    ASSERT(A.Check(s.c,s.src.p,now) = expected); (* X06 *)
+    ASSERT(A.NextStop(s.c,s.src.b,stop) = A.Ok); ASSERT(stop.cause = expected)
+  END;
+  Detach(s,FALSE); ASSERT(A.Check(s.c,s.src.p,42) = A.Busy);
+  ASSERT(A.Observe(s.c,s.src.e,r) = A.Ok); ASSERT(r.outcome = expected);
+  ASSERT(A.Retire(s.c,s.src.p) = A.Ok); Finish(s)
+END Race;
+
+PROCEDURE Timeout(VAR s: Session);
+VAR step: A.Step; dst: ARRAY 2 OF BYTE; short: ARRAY 1 OF BYTE; code,cleanup: INTEGER;
+BEGIN
+  Start(s); Launch(s,42); ASSERT(Write(s,1) = A.Ok);
+  ASSERT(A.Await(s.c,s.task,s.src.e,5,17) = A.Ok);
+  ASSERT(A.Next(s.c,4,1,step) = A.Empty); s.now := 5;
+  ASSERT(A.Next(s.c,5,1,step) = A.Ok); ASSERT(step.cause = A.TimedOut); (* X07 *)
+  ASSERT(A.Check(s.c,s.src.p,4) = A.Invalid); ASSERT(A.Check(s.c,s.src.p,5) = A.Ok);
+  Detach(s,FALSE); short[0] := 99; code := 70; cleanup := 9;
+  ASSERT(Take(s,short,code,cleanup) = A.NoSpace);
+  ASSERT((short[0] = 99) & (code = 70) & (cleanup = 9));
+  ASSERT(Take(s,dst,code,cleanup) = A.Ok);
+  ASSERT((dst[0] = 11) & (dst[1] = 22) & (code = A.Succeeded));
+  ASSERT(Take(s,dst,code,cleanup) = A.Stale); Finish(s)
+END Timeout;
+
+PROCEDURE Shutdown();
+VAR oneTask: A.Result; step: A.Step; stop: A.Stop; code,cleanup: INTEGER; dst: ARRAY 2 OF BYTE;
+BEGIN
+  Start(one); Start(two); Launch(one,42);
+  ASSERT(Write(one,0) = A.Ok); ASSERT(A.Shutdown(one.c) = A.Ok);
+  ASSERT(A.Shutdown(one.c) = A.Ok);
+  ASSERT(A.Finish(one.c,one.task,A.Cancelled,0) = A.Ok);
+  WHILE A.NextStop(one.c,one.src.b,stop) = A.Empty DO ASSERT(A.Next(one.c,0,1,step) = A.Pending) END;
+  Detach(one,TRUE); ASSERT(A.Unbind(two.c,one.src.b) = A.Stale); (* X08 *)
+  ASSERT(A.Close(one.c) = A.Busy);
+  Detach(one,FALSE); ASSERT(Take(one,dst,code,cleanup) = A.Ok);
+  ASSERT((code = A.Cancelled) & (cleanup = 71));
+  ASSERT(A.TakeTask(one.c,one.task,oneTask) = A.Ok);
+  ASSERT(A.Unbind(one.c,one.src.b) = A.Ok);
+  WHILE A.Next(one.c,0,1,step) = A.Pending DO END;
+  ASSERT(A.ReleaseScope(one.c,one.child) = A.Ok);
+  ASSERT(A.ReleaseScope(one.c,one.branch) = A.Ok);
+  ASSERT(A.Close(one.c) = A.Ok); ASSERT(A.Close(one.c) = A.Closed);
+  Finish(two)
+END Shutdown;
+(* Direct timeout delivery, FIFO stops and removal from the middle of a queue. *)
+PROCEDURE Stops(VAR s: Session);
+VAR l: A.Limits; a,b,c: A.Producer; e: A.Event; stop: A.Stop; step: A.Step; state: A.State;
+BEGIN
+  l.scopes := 1; l.depth := 1; l.bindings := 1; l.operations := 3; l.tasks := 0;
+  ASSERT(A.Open(s.c,l,s.root) = A.Ok);
+  ASSERT(A.Bind(s.c,s.src.b) = A.Ok);
+  ASSERT(A.Reserve(s.c,s.src.b,s.root,1,5,a,e) = A.Ok); ASSERT(A.Commit(s.c,a) = A.Ok);
+  ASSERT(A.Reserve(s.c,s.src.b,s.root,2,6,b,e) = A.Ok); ASSERT(A.Commit(s.c,b) = A.Ok);
+  ASSERT(A.Reserve(s.c,s.src.b,s.root,3,7,c,e) = A.Ok); ASSERT(A.Commit(s.c,c) = A.Ok);
+  ASSERT(A.Next(s.c,5,1,step) = A.Pending);
+  ASSERT(A.RequestStop(s.c,b) = A.Ok); ASSERT(A.RequestStop(s.c,c) = A.Ok);
+  ASSERT(A.Settle(s.c,b,A.Cancelled,0) = A.Ok); ASSERT(A.Retire(s.c,b) = A.Ok);
+  ASSERT(A.Inspect(s.c,5,state) = A.Ok); ASSERT((state.stops = 2) & (state.nextDeadline = A.Never));
+  ASSERT(A.NextStop(s.c,s.src.b,stop) = A.Ok); ASSERT((stop.route = 1) & (stop.cause = A.TimedOut));
+  ASSERT(A.NextStop(s.c,s.src.b,stop) = A.Ok); ASSERT((stop.route = 3) & (stop.cause = A.Cancelled));
+  ASSERT(A.NextStop(s.c,s.src.b,stop) = A.Empty);
+  ASSERT(A.Settle(s.c,a,A.TimedOut,0) = A.Ok); ASSERT(A.Retire(s.c,a) = A.Ok);
+  ASSERT(A.Settle(s.c,c,A.Cancelled,0) = A.Ok); ASSERT(A.Retire(s.c,c) = A.Ok);
+  ASSERT(A.Unbind(s.c,s.src.b) = A.Ok); ASSERT(A.Seal(s.c,s.root) = A.Ok);
+  ASSERT(A.Next(s.c,5,1,step) = A.Pending); ASSERT(A.Close(s.c) = A.Ok)
+END Stops;
+
+
+PROCEDURE Dispatch(VAR s: Session);
+VAR l: A.Limits; b,other: A.Binding; step: A.Step; r: A.Result;
+BEGIN
+  l.scopes := 1; l.depth := 1; l.operations := 1; l.tasks := 1; l.bindings := 2;
+  ASSERT(A.Open(s.c,l,s.root) = A.Ok); ASSERT(A.Attach(s.c,b) = A.Ok);
+  ASSERT(A.Attach(s.c,other) = A.Busy); ASSERT(A.Attached(s.c,b));
+  ASSERT(A.Spawn(s.c,s.root,12,A.Never,s.task) = A.Ok);
+  ASSERT(A.Next(s.c,0,1,step) = A.Busy); (* owner *)
+  ASSERT(A.Drive(s.c,other,0,1,TRUE,step) = A.Stale);
+  ASSERT(A.Drive(s.c,b,0,1,FALSE,step) = A.Pending);
+  ASSERT(A.Drive(s.c,b,0,1,TRUE,step) = A.Ok); ASSERT(step.label = 12);
+  ASSERT(A.Unbind(s.c,b) = A.Busy);
+  ASSERT(A.Finish(s.c,s.task,A.Succeeded,0) = A.Ok);
+  ASSERT(A.TakeTask(s.c,s.task,r) = A.Ok); ASSERT(A.Unbind(s.c,b) = A.Ok);
+  ASSERT(A.Seal(s.c,s.root) = A.Ok); ASSERT(A.Next(s.c,0,1,step) = A.Pending);
+  ASSERT(A.Close(s.c) = A.Ok)
+END Dispatch;
+
+PROCEDURE LocalStops(VAR s: Session);
+VAR l: A.Limits; p: ARRAY 5 OF A.Producer; e: ARRAY 5 OF A.Event;
+    items: ARRAY 3 OF A.Settlement; first: A.Settlement;
+    stop: A.Stop; step: A.Step; r: A.Result; st: A.State; bad: A.Binding; n,i: INTEGER;
+BEGIN
+  l.scopes := 1; l.depth := 1; l.operations := 5; l.tasks := 1; l.bindings := 1;
+  ASSERT(A.Open(s.c,l,s.root) = A.Ok); ASSERT(A.Bind(s.c,s.src.b) = A.Ok);
+  FOR i := 0 TO 4 DO
+    ASSERT(A.Reserve(s.c,s.src.b,s.root,10+i,5+i,p[i],e[i]) = A.Ok);
+    IF i = 2 THEN ASSERT(A.Commit(s.c,p[i]) = A.Ok)
+    ELSE ASSERT(A.CommitLocal(s.c,p[i]) = A.Ok) END
+  END;
+  ASSERT(A.Spawn(s.c,s.root,1,A.Never,s.task) = A.Ok);
+  ASSERT(A.Next(s.c,0,1,step) = A.Ok);
+  ASSERT(A.Await(s.c,s.task,e[0],20,42) = A.Ok);
+  ASSERT(A.Next(s.c,5,1,step) = A.Pending);
+  FOR i := 0 TO 4 DO ASSERT(A.RequestStop(s.c,p[i]) = A.Ok) END;
+  n := 77; items[1].route := 99;
+  ASSERT(A.SettleStops(s.c,bad,1,items,n) = A.Stale);
+  ASSERT(A.SettleStops(s.c,s.src.b,-1,items,n) = A.Invalid);
+  ASSERT(A.SettleStops(s.c,s.src.b,4,items,n) = A.Invalid);
+  ASSERT((n = 77) & (items[1].route = 99));
+  ASSERT(A.SettleStops(s.c,s.src.b,0,items,n) = A.Ok); ASSERT(n = 0);
+  ASSERT(A.SettleStops(s.c,s.src.b,1,items,n) = A.Ok);
+  ASSERT((n = 1) & (items[0].route = 10) & (items[1].route = 99)); (* prefix *)
+  first := items[0]; ASSERT(A.Matches(first,p[0]) & ~A.Matches(first,p[1]));
+  ASSERT(A.Observe(s.c,e[0],r) = A.Ok); ASSERT(r.outcome = A.TimedOut); (* winner *)
+  ASSERT(A.Retire(s.c,p[0]) = A.Busy);
+  ASSERT(A.SettleStops(s.c,s.src.b,3,items,n) = A.Ok);
+  ASSERT((n = 1) & (items[0].route = 11)); (* barrier *)
+  ASSERT(A.SettleStops(s.c,s.src.b,3,items,n) = A.Ok); ASSERT(n = 0);
+  ASSERT(A.Inspect(s.c,5,st) = A.Ok);
+  ASSERT((st.stops = 3) & (st.retained = 2) & (st.operations = 3));
+  ASSERT(A.NextStop(s.c,s.src.b,stop) = A.Ok); ASSERT(stop.route = 12);
+  ASSERT(A.Settle(s.c,stop.producer,A.Failed,7) = A.Ok);
+  ASSERT(A.SettleStops(s.c,s.src.b,3,items,n) = A.Ok);
+  ASSERT((n = 2) & (items[0].route = 13) & (items[1].route = 14));
+  ASSERT(A.NextStop(s.c,s.src.b,stop) = A.Empty);
+  ASSERT(A.Next(s.c,5,1,step) = A.Ok); ASSERT(step.label = 42);
+  ASSERT(A.Finish(s.c,s.task,A.Succeeded,0) = A.Ok);
+  ASSERT(A.TakeTask(s.c,s.task,r) = A.Ok);
+  FOR i := 0 TO 4 DO
+    ASSERT(A.Settle(s.c,p[i],A.Succeeded,0) = A.Busy);
+    ASSERT(A.Observe(s.c,e[i],r) = A.Ok);
+    IF i > 0 THEN ASSERT(r.outcome = A.Cancelled) END;
+    IF i = 2 THEN ASSERT(r.reason = 7) END;
+    ASSERT(A.Retire(s.c,p[i]) = A.Ok); ASSERT(A.Retire(s.c,p[i]) = A.Stale)
+  END;
+  ASSERT(A.Reserve(s.c,s.src.b,s.root,10,5,p[0],e[0]) = A.Ok);
+  ASSERT(~A.Matches(first,p[0]));
+  ASSERT(A.CommitLocal(s.c,p[0]) = A.Ok);
+  ASSERT(A.SettleStops(s.c,s.src.b,1,items,n) = A.Ok); ASSERT(n = 1);
+  ASSERT(A.Retire(s.c,p[0]) = A.Ok); ASSERT(A.Unbind(s.c,s.src.b) = A.Ok);
+  ASSERT(A.Seal(s.c,s.root) = A.Ok); ASSERT(A.Next(s.c,5,1,step) = A.Pending);
+  ASSERT(A.Close(s.c) = A.Ok)
+END LocalStops;
+
+PROCEDURE Receipts(VAR s: Session);
+VAR l: A.Limits; p,old: A.Producer; e,previous: A.Event; step: A.Step;
+    r,observed: A.Result; st: A.State;
+BEGIN
+  l.scopes := 1; l.depth := 1; l.operations := 1; l.tasks := 1; l.bindings := 1;
+  ASSERT(A.Open(s.c,l,s.root) = A.Ok); ASSERT(A.Bind(s.c,s.src.b) = A.Ok);
+  ASSERT(A.Reserve(s.c,s.src.b,s.root,7,5,p,e) = A.Ok);
+  r.outcome := 77; r.reason := 88;
+  ASSERT(A.TakeResult(s.c,p,e,r) = A.Pending);
+  ASSERT(A.CommitLocal(s.c,p) = A.Ok);
+  ASSERT(A.TakeResult(s.c,p,e,r) = A.Pending);
+  ASSERT((r.outcome = 77) & (r.reason = 88));
+  ASSERT(A.Spawn(s.c,s.root,1,A.Never,s.task) = A.Ok);
+  ASSERT(A.Next(s.c,0,1,step) = A.Ok);
+  ASSERT(A.Await(s.c,s.task,e,A.Never,42) = A.Ok);
+  ASSERT(A.Next(s.c,5,1,step) = A.Pending);
+  ASSERT(A.Settle(s.c,p,A.Succeeded,99) = A.Ok);
+  ASSERT(A.RenewTimeout(s.c,s.root,9,p,e,r) = A.Busy); (* renew-claim *)
+  ASSERT(A.TakeResult(s.c,p,e,r) = A.Busy); (* claim *)
+  ASSERT((r.outcome = 77) & (r.reason = 88));
+  ASSERT(A.Observe(s.c,e,observed) = A.Ok);
+  ASSERT(A.Next(s.c,5,1,step) = A.Ok); ASSERT(step.label = 42);
+  ASSERT(A.TakeResult(s.c,p,e,r) = A.Ok);
+  ASSERT((r.outcome = A.TimedOut) & (r.reason = 99)); (* receipt *)
+  ASSERT((r.outcome = observed.outcome) & (r.reason = observed.reason));
+  ASSERT(A.Finish(s.c,s.task,A.Succeeded,0) = A.Ok);
+  ASSERT(A.TakeTask(s.c,s.task,observed) = A.Ok);
+  ASSERT(A.TakeResult(s.c,p,e,r) = A.Stale); (* consumed *)
+  ASSERT(A.Observe(s.c,e,r) = A.Stale); ASSERT(A.Retire(s.c,p) = A.Stale);
+  old := p; previous := e;
+  ASSERT(A.Reserve(s.c,s.src.b,s.root,7,A.Never,p,e) = A.Ok);
+  ASSERT(A.Commit(s.c,p) = A.Ok); ASSERT(A.RequestStop(s.c,p) = A.Ok);
+  ASSERT(A.Settle(s.c,p,A.Failed,13) = A.Ok);
+  ASSERT(A.TakeResult(s.c,p,previous,r) = A.Stale); (* pairing *)
+  ASSERT(A.TakeResult(s.c,old,e,r) = A.Stale);
+  ASSERT(A.TakeResult(s.c,old,previous,r) = A.Stale);
+  ASSERT(A.TakeResult(two.c,p,e,r) = A.Stale);
+  ASSERT((r.outcome = A.TimedOut) & (r.reason = 99));
+  ASSERT(A.Inspect(s.c,5,st) = A.Ok); ASSERT(st.retained = 1);
+  ASSERT(A.TakeResult(s.c,p,e,r) = A.Ok);
+  ASSERT((r.outcome = A.Cancelled) & (r.reason = 13));
+  ASSERT(A.Inspect(s.c,5,st) = A.Ok); ASSERT(st.retained = 0);
+  ASSERT(A.Unbind(s.c,s.src.b) = A.Ok); ASSERT(A.Seal(s.c,s.root) = A.Ok);
+  ASSERT(A.Next(s.c,5,1,step) = A.Pending); ASSERT(A.Close(s.c) = A.Ok);
+  ASSERT(A.TakeResult(s.c,p,e,r) = A.Stale)
+END Receipts;
+
+PROCEDURE Renewal(VAR s: Session);
+VAR l: A.Limits; p,old: A.Producer; e,prior: A.Event; r: A.Result;
+    st: A.State; step: A.Step; child: A.Scope; items: ARRAY 1 OF A.Settlement; n: INTEGER;
+BEGIN
+  l.scopes := 2; l.depth := 2; l.operations := 1; l.bindings := 1;
+  ASSERT(A.Open(s.c,l,s.root) = A.Ok); ASSERT(A.Bind(s.c,s.src.b) = A.Ok);
+  ASSERT(A.Fork(s.c,s.root,10,child) = A.Ok);
+  ASSERT(A.Reserve(s.c,s.src.b,child,17,2,p,e) = A.Ok);
+  ASSERT(A.CommitLocal(s.c,p) = A.Ok);
+  r.reason := 55; old := p; prior := e;
+  ASSERT(A.RenewTimeout(s.c,child,6,p,e,r) = A.Pending);
+  ASSERT(A.Check(s.c,p,2) = A.TimedOut);
+  ASSERT(A.Settle(s.c,p,A.Failed,42) = A.Ok);
+  ASSERT(A.RenewTimeout(s.c,s.root,6,p,e,r) = A.Stale);
+  ASSERT(A.RenewTimeout(s.c,child,-2,p,e,r) = A.Invalid);
+  ASSERT(A.RenewTimeout(s.c,child,2,p,e,r) = A.TimedOut);
+  ASSERT(r.reason = 55);
+  ASSERT(A.Inspect(s.c,2,st) = A.Ok);
+  ASSERT((st.armed = 0) & (st.operations = 0) & (st.retained = 1));
+  ASSERT(A.RenewTimeout(s.c,child,6,p,e,r) = A.Ok);
+  ASSERT((r.outcome = A.TimedOut) & (r.reason = 42));
+  ASSERT(A.RequestStop(s.c,old) = A.Stale); (* renew-key *)
+  ASSERT(A.Observe(s.c,prior,r) = A.Stale);
+  ASSERT(A.TakeResult(s.c,p,e,r) = A.Pending);
+  ASSERT(A.Inspect(s.c,2,st) = A.Ok);
+  ASSERT((st.armed = 1) & (st.nextDeadline = 6) & (st.retained = 0) & (st.operations = 1));
+  ASSERT(A.Next(s.c,6,1,step) = A.Pending);
+  ASSERT(A.SettleStops(s.c,s.src.b,1,items,n) = A.Ok);
+  ASSERT((n = 1) & (items[0].route = 17) & A.Matches(items[0],p));
+  ASSERT(A.RenewTimeout(s.c,child,A.Never,p,prior,r) = A.Stale);
+  ASSERT(A.RenewTimeout(s.c,child,A.Never,p,e,r) = A.Ok);
+  ASSERT(A.Inspect(s.c,6,st) = A.Ok); ASSERT(st.nextDeadline = 10); (* renew-due *)
+  ASSERT(A.Check(s.c,p,10) = A.TimedOut);
+  ASSERT(A.Settle(s.c,p,A.Succeeded,12) = A.Ok);
+  ASSERT(A.RenewTimeout(s.c,child,A.Never,p,e,r) = A.TimedOut);
+  ASSERT(A.CancelScope(s.c,s.root) = A.Ok);
+  ASSERT(A.RenewTimeout(s.c,child,A.Never,p,e,r) = A.Closed);
+  ASSERT(A.TakeResult(s.c,p,e,r) = A.Ok);
+  ASSERT((r.outcome = A.TimedOut) & (r.reason = 12));
+  REPEAT n := A.Next(s.c,10,8,step) UNTIL n = A.Empty;
+  ASSERT(A.ReleaseScope(s.c,child) = A.Ok);
+  ASSERT(A.Unbind(s.c,s.src.b) = A.Ok); ASSERT(A.Close(s.c) = A.Ok)
+END Renewal;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  JoinOrder(one,FALSE); JoinOrder(one,TRUE); Refusal(one);
+  Cancellation(one); Shutdown(); Sessions();
+  Race(one,41,A.Succeeded); Race(one,42,A.TimedOut); Race(one,42,A.Cancelled);
+  Timeout(one); Stops(one); LocalStops(one); Receipts(one); Renewal(one); Dispatch(one)
+RETURN 0 END main;
+END Main.
